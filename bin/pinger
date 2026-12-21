@@ -1,0 +1,897 @@
+#!/usr/bin/env bash
+#
+# pinger: lightweight heartbeat client for Pinger (https://usepinger.com).
+#
+# Sends POST https://api.usepinger.com/v1/ping on the interval chosen by the
+# server. If the server rejects the Device ID (HTTP 401 or 403), all scheduled
+# pings halt until the user runs `pinger set-id <Device ID>`.
+#
+# Pure bash + curl. Works with macOS bash 3.2 / BSD tools and Linux GNU tools.
+# Everything below is wrapped in functions and started from the last line, so
+# the file can be replaced or removed while a copy of it is running.
+
+PINGER_VERSION="1.0.0"
+DEFAULT_API_URL="https://api.usepinger.com/v1/ping"
+DASHBOARD_URL="https://usepinger.com/dashboard"
+LAUNCHD_LABEL="com.usepinger.pinger"
+SYSTEMD_UNIT="pinger.service"
+DEFAULT_INTERVAL=300
+MIN_INTERVAL=60
+MAX_INTERVAL=86400
+NL='
+'
+
+umask 022
+export LC_ALL=C
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+say() { printf '%s\n' "$*"; }
+err() { printf 'pinger: %s\n' "$*" >&2; }
+die() { err "$*"; exit 1; }
+now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+now_epoch() { date +%s; }
+
+is_uint() {
+  case "$1" in '' | *[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+init() {
+  local uname_s xdg
+  [ -n "${HOME:-}" ] || die "HOME is not set"
+  uname_s="${PINGER_OS:-$(uname -s 2>/dev/null)}"
+  case "$uname_s" in
+    Darwin) OS=Darwin; SOURCE=macos ;;
+    Linux) OS=Linux; SOURCE=linux ;;
+    *) die "unsupported operating system '${uname_s:-unknown}'; the Pinger CLI supports macOS and Linux" ;;
+  esac
+
+  xdg="${XDG_CONFIG_HOME:-}"
+  case "$xdg" in /*) ;; *) xdg="$HOME/.config" ;; esac
+  CONFIG_DIR="${PINGER_CONFIG_DIR:-$xdg/pinger}"
+  CONFIG_FILE="$CONFIG_DIR/config"
+  STATE_FILE="$CONFIG_DIR/state"
+  PID_FILE="$CONFIG_DIR/daemon.pid"
+  LOG_FILE="$CONFIG_DIR/pinger.log"
+  INSTALLED_BIN="$HOME/.local/bin/pinger"
+  PLIST_PATH="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+  UNIT_PATH="$xdg/systemd/user/$SYSTEMD_UNIT"
+  API_URL="${PINGER_API_URL:-$DEFAULT_API_URL}"
+  SERVICE_MODE=""
+  SLEEP_PID=""
+
+  BASH_BIN=/bin/bash
+  [ -x "$BASH_BIN" ] || BASH_BIN="${BASH:-bash}"
+  resolve_self
+}
+
+resolve_self() {
+  local src="${BASH_SOURCE[0]:-$0}" dir
+  case "$src" in
+    */*) ;;
+    *) src=$(command -v -- "$src" 2>/dev/null || printf '%s' "$src") ;;
+  esac
+  dir=$(cd "$(dirname "$src")" 2>/dev/null && pwd) || dir=$(dirname "$src")
+  SELF="$dir/$(basename "$src")"
+}
+
+# Key/value files ("key=value" per line) for config and state.
+kv_get() {
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | tail -n 1
+}
+
+kv_set() {
+  local file="$1" keys="" lines="" k v tmp
+  shift
+  while [ $# -ge 2 ]; do
+    k="$1"
+    v=$(printf '%s' "$2" | tr -d '\r\n')
+    shift 2
+    keys="$keys${keys:+|}$k"
+    lines="$lines$k=$v$NL"
+  done
+  mkdir -p "$(dirname "$file")" || return 1
+  tmp="$file.tmp.$$"
+  {
+    [ -f "$file" ] && grep -v -E "^($keys)=" "$file"
+    printf '%s' "$lines"
+  } >"$tmp" && mv -f "$tmp" "$file"
+}
+
+kv_del() {
+  local file="$1" keys="" tmp
+  shift
+  [ -f "$file" ] || return 0
+  while [ $# -gt 0 ]; do
+    keys="$keys${keys:+|}$1"
+    shift
+  done
+  tmp="$file.tmp.$$"
+  { grep -v -E "^($keys)=" "$file"; true; } >"$tmp" && mv -f "$tmp" "$file"
+}
+
+state_get() { kv_get "$STATE_FILE" "$1"; }
+state_set() { kv_set "$STATE_FILE" "$@"; }
+is_halted() { [ "$(state_get state)" = halted ]; }
+
+log() {
+  mkdir -p "$CONFIG_DIR" 2>/dev/null
+  printf '%s %s\n' "$(now_iso)" "$*" >>"$LOG_FILE" 2>/dev/null
+}
+
+rotate_log() {
+  local size tmp
+  [ -f "$LOG_FILE" ] || return 0
+  size=$(wc -c <"$LOG_FILE" | tr -d ' ')
+  is_uint "$size" || return 0
+  [ "$size" -gt 262144 ] || return 0
+  tmp="$LOG_FILE.tmp.$$"
+  # Copy back in place (not mv) so launchd's open log file descriptor stays valid.
+  tail -n 500 "$LOG_FILE" >"$tmp" && cat "$tmp" >"$LOG_FILE"
+  rm -f "$tmp"
+}
+
+# ---------------------------------------------------------------------------
+# Device ID
+# ---------------------------------------------------------------------------
+
+normalize_device_id() {
+  printf '%s' "$1" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
+}
+
+valid_device_id() {
+  case "$1" in '' | *[!23456789abcdefghjkmnpqrstuvwxyz]*) return 1 ;; esac
+  [ "${#1}" -eq 12 ]
+}
+
+device_id_hint() {
+  say "A Device ID is 12 characters: digits 2-9 and lowercase letters except i, l and o. Copy it from $DASHBOARD_URL."
+}
+
+get_device_id() { normalize_device_id "$(kv_get "$CONFIG_FILE" device_id)"; }
+
+save_device_id() {
+  local tmp
+  mkdir -p "$CONFIG_DIR" || return 1
+  tmp="$CONFIG_FILE.tmp.$$"
+  {
+    say "# Pinger configuration (https://usepinger.com)."
+    say "# The Device ID is not a secret. Change it with: pinger set-id <Device ID>"
+    say "device_id=$1"
+  } >"$tmp" && mv -f "$tmp" "$CONFIG_FILE"
+}
+
+require_device_id() {
+  DEVICE_ID=$(get_device_id)
+  if [ -z "$DEVICE_ID" ]; then
+    err "no Device ID is configured. Run: pinger set-id <Device ID>"
+    device_id_hint >&2
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Ping
+# ---------------------------------------------------------------------------
+
+os_version() {
+  local v=""
+  case "$OS" in
+    Darwin)
+      v=$(sw_vers -productVersion 2>/dev/null)
+      if [ -n "$v" ]; then say "macOS $v"; else say "Darwin $(uname -r 2>/dev/null)"; fi
+      ;;
+    Linux)
+      [ -r /etc/os-release ] && v=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | tail -n 1 | tr -d "\"'")
+      if [ -n "$v" ]; then say "$v"; else say "Linux $(uname -r 2>/dev/null)"; fi
+      ;;
+  esac
+}
+
+json_escape() {
+  printf '%s' "$1" | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | cut -c1-200
+}
+
+json_number() {
+  printf '%s' "$1" | tr -d '\r\n' |
+    sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p'
+}
+
+json_string() {
+  printf '%s' "$1" | tr -d '\r\n' |
+    sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+
+clamp_interval() {
+  local v="$1"
+  if ! is_uint "$v"; then v=$DEFAULT_INTERVAL; fi
+  v=$((10#$v))
+  [ "$v" -lt "$MIN_INTERVAL" ] && v=$MIN_INTERVAL
+  [ "$v" -gt "$MAX_INTERVAL" ] && v=$MAX_INTERVAL
+  say "$v"
+}
+
+current_interval() {
+  local v
+  v=$(state_get ping_interval_seconds)
+  if is_uint "$v"; then clamp_interval "$v"; else say "$DEFAULT_INTERVAL"; fi
+}
+
+curl_error_text() {
+  case "$1" in
+    6) say "could not resolve host" ;;
+    7) say "could not connect to server" ;;
+    28) say "request timed out" ;;
+    35 | 51 | 53 | 54 | 58 | 59 | 60 | 77 | 80 | 82 | 83 | 90 | 91) say "TLS error (curl exit code $1)" ;;
+    127) say "curl is not installed" ;;
+    *) say "curl exit code $1" ;;
+  esac
+}
+
+# Sets PING_HTTP ("000" on network failure), PING_BODY and PING_CURL_RC.
+send_ping() {
+  local device_id="$1" json resp
+  json=$(printf '{"deviceId":"%s","source":"%s","appVersion":"%s","osVersion":"%s","timestamp":"%s"}' \
+    "$device_id" "$SOURCE" "$(json_escape "$PINGER_VERSION")" "$(json_escape "$(os_version)")" "$(now_iso)")
+  if ! command -v curl >/dev/null 2>&1; then
+    PING_HTTP=000 PING_BODY="" PING_CURL_RC=127
+    return
+  fi
+  resp=$(curl -s -X POST --connect-timeout 10 --max-time 30 \
+    -A "pinger-cli/$PINGER_VERSION ($SOURCE)" \
+    -H "Content-Type: application/json" \
+    -H "X-Device-Id: $device_id" \
+    --data-binary "$json" \
+    -w "${NL}%{http_code}" \
+    "$API_URL" 2>/dev/null)
+  PING_CURL_RC=$?
+  PING_HTTP="${resp##*$NL}"
+  PING_BODY="${resp%$NL*}"
+  if [ "$PING_CURL_RC" -ne 0 ] || ! is_uint "$PING_HTTP" || [ "$PING_HTTP" = 000 ]; then
+    [ "$PING_CURL_RC" -ne 0 ] || PING_CURL_RC=1
+    PING_HTTP=000
+    PING_BODY=""
+  fi
+}
+
+# Sends one ping and records the outcome in the state file.
+# Returns 0 when accepted, 1 on a transient failure (network, 5xx, 429, ...),
+# and 2 when the Device ID was rejected (401/403), after halting pinging.
+# Inside the daemon a rejection exits the process instead of returning.
+ping_once() {
+  local id status reason interval now
+  id=$(get_device_id)
+  send_ping "$id"
+  status="$PING_HTTP"
+  now=$(now_iso)
+  case "$status" in
+    2??)
+      interval=$(json_number "$PING_BODY" pingIntervalSeconds)
+      if is_uint "$interval"; then interval=$(clamp_interval "$interval"); else interval=$(current_interval); fi
+      state_set last_ping_at "$now" last_ping_epoch "$(now_epoch)" last_ping_http_status "$status" \
+        last_ping_result accepted last_success_at "$now" ping_interval_seconds "$interval"
+      PING_MESSAGE="HTTP $status accepted; next ping in ${interval}s (interval set by server)"
+      log "ping ok for $id: $PING_MESSAGE"
+      return 0
+      ;;
+    401 | 403)
+      reason=$(json_string "$PING_BODY" error)
+      [ -n "$reason" ] || reason="Device ID rejected"
+      state_set last_ping_at "$now" last_ping_epoch "$(now_epoch)" last_ping_http_status "$status" \
+        last_ping_result "rejected: $reason"
+      PING_MESSAGE="HTTP $status: $reason"
+      log "ping rejected for $id: $PING_MESSAGE"
+      halt_pinging "$status" "$reason"
+      return 2
+      ;;
+    000)
+      reason=$(curl_error_text "$PING_CURL_RC")
+      state_set last_ping_at "$now" last_ping_epoch "$(now_epoch)" last_ping_http_status "none" \
+        last_ping_result "network error: $reason"
+      PING_MESSAGE="network error ($reason); not halting, retrying in $(current_interval)s"
+      log "ping failed for $id: $PING_MESSAGE"
+      return 1
+      ;;
+    *)
+      reason=$(json_string "$PING_BODY" error)
+      state_set last_ping_at "$now" last_ping_epoch "$(now_epoch)" last_ping_http_status "$status" \
+        last_ping_result "error${reason:+: $reason}"
+      PING_MESSAGE="HTTP $status${reason:+ ($reason)}; not halting, retrying in $(current_interval)s"
+      log "ping failed for $id: $PING_MESSAGE"
+      return 1
+      ;;
+  esac
+}
+
+# Records the halt first, then stops the background service, so the halt holds
+# even if stopping the service kills this process.
+halt_pinging() {
+  state_set state halted halted_http_status "$1" halted_reason "$2" halted_at "$(now_iso)"
+  log "HALTED: server rejected the Device ID (HTTP $1: $2). No more pings until 'pinger set-id <Device ID>'."
+  if [ -n "${PINGER_IN_DAEMON:-}" ]; then
+    remove_pid_file
+    # With the default TERM action, unloading our own launchd job kills us
+    # right away instead of deadlocking until launchd's exit timeout.
+    trap - EXIT INT TERM
+    service_stop --self
+    # Exit 0: KeepAlive(SuccessfulExit=false) / Restart=on-failure never relaunch it.
+    exit 0
+  fi
+  service_stop
+}
+
+print_halted_notice() {
+  say "Pinging is HALTED: the server rejected Device ID $(get_device_id) with HTTP $(state_get halted_http_status) ($(state_get halted_reason)) at $(state_get halted_at)."
+  say "No pings are sent until you set a valid Device ID. Copy it from $DASHBOARD_URL and run:"
+  say "  pinger set-id <Device ID>"
+}
+
+report_ping() {
+  case "$1" in
+    0)
+      say "OK: ping accepted ($PING_MESSAGE)."
+      say "Your device should show as UP on $DASHBOARD_URL"
+      ;;
+    2)
+      say "ERROR: the server rejected Device ID $(get_device_id) ($PING_MESSAGE)."
+      say "Pinging is halted and the background service was stopped; no more pings will be sent."
+      say "Copy the Device ID from $DASHBOARD_URL and run:"
+      say "  pinger set-id <Device ID>"
+      ;;
+    *)
+      say "WARNING: ping failed: $PING_MESSAGE."
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Background service (launchd on macOS, systemd --user on Linux)
+# ---------------------------------------------------------------------------
+
+systemd_user_available() {
+  command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
+}
+
+get_service_mode() {
+  [ -n "$SERVICE_MODE" ] && return 0
+  if [ "${PINGER_SKIP_SERVICE:-}" = 1 ]; then
+    SERVICE_MODE=none
+  elif [ "$OS" = Darwin ]; then
+    SERVICE_MODE=launchd
+  elif systemd_user_available; then
+    SERVICE_MODE=systemd
+  else
+    SERVICE_MODE=background
+  fi
+}
+
+launchd_domain() { say "gui/$(id -u)"; }
+
+xml_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+# Quotes a value for a systemd unit line; $1 = value, $2 = "exec" to also escape "$".
+systemd_quote() {
+  local v
+  v=$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g')
+  [ "${2:-}" = exec ] && v=$(printf '%s' "$v" | sed -e 's/\$/$$/g')
+  printf '"%s"' "$v"
+}
+
+write_plist() {
+  local tmp api_xml=""
+  mkdir -p "$(dirname "$PLIST_PATH")" "$CONFIG_DIR" || return 1
+  if [ "$API_URL" != "$DEFAULT_API_URL" ]; then
+    api_xml="    <key>PINGER_API_URL</key>$NL    <string>$(xml_escape "$API_URL")</string>$NL"
+  fi
+  tmp="$PLIST_PATH.tmp.$$"
+  cat >"$tmp" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$LAUNCHD_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(xml_escape "$BASH_BIN")</string>
+    <string>$(xml_escape "$SELF")</string>
+    <string>daemon</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PINGER_CONFIG_DIR</key>
+    <string>$(xml_escape "$CONFIG_DIR")</string>
+${api_xml}  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Relaunch only after a crash. The daemon exits 0 when halted or stopped. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <key>StandardOutPath</key>
+  <string>$(xml_escape "$LOG_FILE")</string>
+  <key>StandardErrorPath</key>
+  <string>$(xml_escape "$LOG_FILE")</string>
+</dict>
+</plist>
+EOF
+  [ $? -eq 0 ] && mv -f "$tmp" "$PLIST_PATH"
+}
+
+write_unit() {
+  local tmp api_line=""
+  mkdir -p "$(dirname "$UNIT_PATH")" "$CONFIG_DIR" || return 1
+  if [ "$API_URL" != "$DEFAULT_API_URL" ]; then
+    api_line="Environment=$(systemd_quote "PINGER_API_URL=$API_URL")$NL"
+  fi
+  tmp="$UNIT_PATH.tmp.$$"
+  cat >"$tmp" <<EOF
+[Unit]
+Description=Pinger heartbeat for usepinger.com
+Documentation=https://github.com/usepinger/install
+
+[Service]
+Type=simple
+ExecStart=$(systemd_quote "$BASH_BIN" exec) $(systemd_quote "$SELF" exec) daemon
+Environment=$(systemd_quote "PINGER_CONFIG_DIR=$CONFIG_DIR")
+${api_line}# Restart only after a crash. The daemon exits 0 when halted or stopped.
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target
+EOF
+  [ $? -eq 0 ] && mv -f "$tmp" "$UNIT_PATH"
+}
+
+service_start() {
+  get_service_mode
+  kill_pid_file_daemon
+  case "$SERVICE_MODE" in
+    none)
+      say "Background service: skipped (PINGER_SKIP_SERVICE=1)."
+      ;;
+    launchd)
+      local domain
+      domain=$(launchd_domain)
+      write_plist || { err "could not write $PLIST_PATH"; return 1; }
+      launchctl bootout "$domain/$LAUNCHD_LABEL" >/dev/null 2>&1
+      launchctl enable "$domain/$LAUNCHD_LABEL" >/dev/null 2>&1
+      if launchctl bootstrap "$domain" "$PLIST_PATH" >/dev/null 2>&1 ||
+        { sleep 1 && launchctl bootstrap "$domain" "$PLIST_PATH" >/dev/null 2>&1; } ||
+        launchctl load -w "$PLIST_PATH" >/dev/null 2>&1; then
+        say "Background service: launchd agent $LAUNCHD_LABEL loaded ($PLIST_PATH)."
+      else
+        err "could not load the launchd agent. Try: launchctl bootstrap $domain \"$PLIST_PATH\""
+        return 1
+      fi
+      ;;
+    systemd)
+      write_unit || { err "could not write $UNIT_PATH"; return 1; }
+      if systemctl --user daemon-reload >/dev/null 2>&1 &&
+        systemctl --user enable "$SYSTEMD_UNIT" >/dev/null 2>&1 &&
+        systemctl --user restart "$SYSTEMD_UNIT" >/dev/null 2>&1; then
+        say "Background service: systemd user service $SYSTEMD_UNIT enabled and started ($UNIT_PATH)."
+      else
+        err "could not start the systemd user service. Check: systemctl --user status $SYSTEMD_UNIT"
+        return 1
+      fi
+      ;;
+    background)
+      mkdir -p "$CONFIG_DIR" || return 1
+      if command -v nohup >/dev/null 2>&1; then
+        nohup "$BASH_BIN" "$SELF" daemon </dev/null >>"$LOG_FILE" 2>&1 &
+      else
+        "$BASH_BIN" "$SELF" daemon </dev/null >>"$LOG_FILE" 2>&1 &
+      fi
+      say "Background service: no systemd user session is available, so pinger started as a"
+      say "background process (pid $!). It will not survive a reboot or logout. To start it at"
+      say "boot, add this line with 'crontab -e':"
+      say "  @reboot \"$SELF\" daemon >/dev/null 2>&1"
+      ;;
+  esac
+  return 0
+}
+
+# $1 = "--self" when the daemon stops its own service (must not block on itself).
+service_stop() {
+  local self="${1:-}"
+  get_service_mode
+  case "$SERVICE_MODE" in
+    launchd)
+      launchctl bootout "$(launchd_domain)/$LAUNCHD_LABEL" >/dev/null 2>&1 ||
+        { [ -f "$PLIST_PATH" ] && launchctl unload "$PLIST_PATH" >/dev/null 2>&1; }
+      ;;
+    systemd)
+      if [ -n "$self" ]; then
+        systemctl --user stop --no-block "$SYSTEMD_UNIT" >/dev/null 2>&1
+      else
+        systemctl --user stop "$SYSTEMD_UNIT" >/dev/null 2>&1
+      fi
+      ;;
+  esac
+  [ -n "$self" ] || kill_pid_file_daemon
+  return 0
+}
+
+# Sets SERVICE_DESC and SERVICE_ACTIVE (1/0).
+describe_service() {
+  local pid
+  get_service_mode
+  SERVICE_ACTIVE=0
+  pid=$(cat "$PID_FILE" 2>/dev/null)
+  if is_uint "$pid" && pid_is_pinger "$pid"; then SERVICE_ACTIVE=1; else pid=""; fi
+  case "$SERVICE_MODE" in
+    none)
+      SERVICE_DESC="skipped (PINGER_SKIP_SERVICE=1)"
+      ;;
+    launchd)
+      if launchctl print "$(launchd_domain)/$LAUNCHD_LABEL" >/dev/null 2>&1; then
+        SERVICE_ACTIVE=1
+        SERVICE_DESC="launchd agent $LAUNCHD_LABEL loaded"
+      elif [ -f "$PLIST_PATH" ]; then
+        SERVICE_DESC="launchd agent $LAUNCHD_LABEL not loaded"
+      else
+        SERVICE_DESC="launchd agent not installed"
+      fi
+      ;;
+    systemd)
+      if systemctl --user is-active --quiet "$SYSTEMD_UNIT" >/dev/null 2>&1; then
+        SERVICE_ACTIVE=1
+        SERVICE_DESC="systemd user service $SYSTEMD_UNIT active"
+      elif [ -f "$UNIT_PATH" ]; then
+        SERVICE_DESC="systemd user service $SYSTEMD_UNIT inactive"
+      else
+        SERVICE_DESC="systemd user service not installed"
+      fi
+      ;;
+    background)
+      SERVICE_DESC="background process (no systemd user session)"
+      ;;
+  esac
+  [ -n "$pid" ] && SERVICE_DESC="$SERVICE_DESC; daemon pid $pid"
+  return 0
+}
+
+pid_is_pinger() {
+  local cmd
+  kill -0 "$1" 2>/dev/null || return 1
+  cmd=$(ps -p "$1" -o command= 2>/dev/null) || return 0
+  case "$cmd" in *pinger*) return 0 ;; *) return 1 ;; esac
+}
+
+kill_pid_file_daemon() {
+  local pid i=0
+  pid=$(cat "$PID_FILE" 2>/dev/null)
+  is_uint "$pid" || return 0
+  [ "$pid" != "$$" ] || return 0
+  if pid_is_pinger "$pid"; then
+    kill "$pid" 2>/dev/null
+    while pid_is_pinger "$pid" && [ "$i" -lt 50 ]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+  fi
+  pid_is_pinger "$pid" || rm -f "$PID_FILE"
+}
+
+remove_pid_file() {
+  [ "$(cat "$PID_FILE" 2>/dev/null)" = "$$" ] && rm -f "$PID_FILE"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Daemon
+# ---------------------------------------------------------------------------
+
+claim_pid_file() {
+  local pid i=0
+  mkdir -p "$CONFIG_DIR" || return 1
+  pid=$(cat "$PID_FILE" 2>/dev/null)
+  if is_uint "$pid" && [ "$pid" != "$$" ]; then
+    # A previous instance may still be shutting down during a restart.
+    while pid_is_pinger "$pid" && [ "$i" -lt 100 ]; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if pid_is_pinger "$pid"; then
+      log "another pinger daemon is already running (pid $pid); exiting"
+      return 1
+    fi
+  fi
+  say "$$" >"$PID_FILE"
+}
+
+daemon_should_run() {
+  case "$(state_get state)" in
+    halted)
+      log "pinging is halted (HTTP $(state_get halted_http_status): $(state_get halted_reason)); not pinging. Run 'pinger set-id <Device ID>' to resume."
+      return 1
+      ;;
+    stopped)
+      log "stopped with 'pinger stop'; not pinging. Run 'pinger start' to resume."
+      return 1
+      ;;
+  esac
+  if ! valid_device_id "$(get_device_id)"; then
+    log "no valid Device ID configured; not pinging. Run 'pinger set-id <Device ID>'."
+    return 1
+  fi
+  return 0
+}
+
+pause() {
+  sleep "$1" &
+  SLEEP_PID=$!
+  wait "$SLEEP_PID"
+  SLEEP_PID=""
+}
+
+on_daemon_signal() {
+  [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
+  log "daemon stopped by signal"
+  exit 0
+}
+
+cmd_daemon() {
+  local max="${PINGER_DAEMON_MAX_LOOPS:-0}" n=0 last now interval
+  export PINGER_IN_DAEMON=1
+  is_uint "$max" || max=0
+  trap on_daemon_signal INT TERM
+  trap remove_pid_file EXIT
+  claim_pid_file || exit 0
+  log "daemon started (pinger $PINGER_VERSION, pid $$, endpoint $API_URL)"
+  daemon_should_run || exit 0
+
+  # After a restart, wait out the rest of the current interval instead of pinging again right away.
+  last=$(state_get last_ping_epoch)
+  now=$(now_epoch)
+  interval=$(current_interval)
+  if is_uint "$last" && [ "$last" -le "$now" ] && [ $((now - last)) -lt "$interval" ]; then
+    pause $((interval - (now - last)))
+  fi
+
+  while :; do
+    daemon_should_run || exit 0
+    rotate_log
+    ping_once
+    n=$((n + 1))
+    if [ "$max" -gt 0 ] && [ "$n" -ge "$max" ]; then
+      log "daemon exiting after $n ping(s) (PINGER_DAEMON_MAX_LOOPS)"
+      exit 0
+    fi
+    pause "$(current_interval)"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+cmd_set_id() {
+  local raw="" id was_halted="" rc
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h | --help) usage; return 0 ;;
+      --) shift; [ $# -gt 0 ] && raw="$1"; break ;;
+      -*) die "unknown option for set-id: $1" ;;
+      *)
+        [ -z "$raw" ] || die "usage: pinger set-id <Device ID>"
+        raw="$1"
+        ;;
+    esac
+    shift
+  done
+  [ -n "$raw" ] || die "usage: pinger set-id <Device ID>"
+  id=$(normalize_device_id "$raw")
+  if ! valid_device_id "$id"; then
+    err "invalid Device ID '$raw'."
+    device_id_hint >&2
+    exit 1
+  fi
+
+  save_device_id "$id" || die "could not write $CONFIG_FILE"
+  is_halted && was_halted=1
+  state_set state active || die "could not write $STATE_FILE"
+  kv_del "$STATE_FILE" halted_http_status halted_reason halted_at
+  say "Device ID set to $id ($CONFIG_FILE)."
+  [ -n "$was_halted" ] && say "Cleared the halted state; pinging resumes."
+
+  say "Sending a test ping to $API_URL ..."
+  ping_once
+  rc=$?
+  report_ping "$rc"
+  if [ "$rc" -eq 2 ]; then
+    return 2
+  fi
+  service_start || return 1
+  [ "$rc" -eq 0 ] && return 0
+  say "Pinging is not halted; the background service retries every $(current_interval)s."
+  return 3
+}
+
+cmd_ping() {
+  local rc
+  [ $# -eq 0 ] || die "usage: pinger ping"
+  require_device_id
+  if is_halted; then
+    print_halted_notice
+    return 2
+  fi
+  say "Pinging $API_URL as Device ID $DEVICE_ID ..."
+  ping_once
+  rc=$?
+  report_ping "$rc"
+  return "$rc"
+}
+
+cmd_start() {
+  [ $# -eq 0 ] || die "usage: pinger start"
+  require_device_id
+  if is_halted; then
+    print_halted_notice
+    return 2
+  fi
+  state_set state active || die "could not write $STATE_FILE"
+  service_start || return 1
+  say "Pinger is running for Device ID $DEVICE_ID."
+}
+
+cmd_stop() {
+  [ $# -eq 0 ] || die "usage: pinger stop"
+  is_halted || state_set state stopped || die "could not write $STATE_FILE"
+  service_stop
+  say "Pinger stopped; no scheduled pings will be sent. Resume with: pinger start"
+}
+
+cmd_status() {
+  local id state last_at result http interval
+  [ $# -eq 0 ] || die "usage: pinger status"
+  id=$(get_device_id)
+  state=$(state_get state)
+  describe_service
+
+  say "Pinger CLI $PINGER_VERSION ($SOURCE)"
+  say "Device ID:      ${id:-not set (run: pinger set-id <Device ID>)}"
+  case "$state" in
+    halted)
+      say "State:          halted (HTTP $(state_get halted_http_status): $(state_get halted_reason), at $(state_get halted_at))"
+      say "                No pings are sent. Fix: pinger set-id <Device ID from $DASHBOARD_URL>"
+      ;;
+    stopped)
+      say "State:          stopped (resume with: pinger start)"
+      ;;
+    *)
+      if [ "$SERVICE_ACTIVE" = 1 ]; then
+        say "State:          running"
+      else
+        say "State:          not running (start with: pinger start)"
+      fi
+      ;;
+  esac
+
+  last_at=$(state_get last_ping_at)
+  if [ -n "$last_at" ]; then
+    http=$(state_get last_ping_http_status)
+    result=$(state_get last_ping_result)
+    if is_uint "$http"; then http="HTTP $http"; else http="no response"; fi
+    say "Last ping:      $last_at ($http, $result)"
+    [ -n "$(state_get last_success_at)" ] && say "Last success:   $(state_get last_success_at)"
+  else
+    say "Last ping:      never"
+  fi
+  interval=$(current_interval)
+  if [ -n "$(state_get ping_interval_seconds)" ]; then
+    say "Ping interval:  ${interval}s (set by server)"
+  else
+    say "Ping interval:  ${interval}s (default until the server sets it)"
+  fi
+  say "Service:        $SERVICE_DESC"
+  [ "$API_URL" != "$DEFAULT_API_URL" ] && say "Endpoint:       $API_URL (PINGER_API_URL)"
+  say "Config:         $CONFIG_FILE"
+  say "State file:     $STATE_FILE"
+  say "Log:            $LOG_FILE"
+  return 0
+}
+
+cmd_uninstall() {
+  local yes="" answer tty="${PINGER_TTY:-/dev/tty}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -y | --yes) yes=1 ;;
+      *) die "usage: pinger uninstall [--yes]" ;;
+    esac
+    shift
+  done
+  if [ -z "$yes" ]; then
+    if [ -r "$tty" ] && (exec <"$tty") 2>/dev/null; then
+      printf 'Remove the Pinger service, CLI and configuration in %s? [y/N] ' "$CONFIG_DIR"
+      IFS= read -r answer <"$tty" || answer=""
+      case "$answer" in y | Y | yes | YES | Yes) ;; *) say "Aborted."; return 1 ;; esac
+    else
+      die "no terminal to confirm; run: pinger uninstall --yes"
+    fi
+  fi
+
+  service_stop
+  if [ "$OS" = Darwin ]; then
+    rm -f "$PLIST_PATH" && say "Removed $PLIST_PATH"
+  elif [ -f "$UNIT_PATH" ]; then
+    if [ "$SERVICE_MODE" = systemd ]; then
+      systemctl --user disable "$SYSTEMD_UNIT" >/dev/null 2>&1
+    fi
+    rm -f "$UNIT_PATH" && say "Removed $UNIT_PATH"
+    [ "$SERVICE_MODE" = systemd ] && systemctl --user daemon-reload >/dev/null 2>&1
+  fi
+
+  rm -f "$CONFIG_FILE" "$STATE_FILE" "$PID_FILE" "$LOG_FILE" "$CONFIG_DIR"/*.tmp.* 2>/dev/null
+  if rmdir "$CONFIG_DIR" 2>/dev/null || [ ! -d "$CONFIG_DIR" ]; then
+    say "Removed $CONFIG_DIR"
+  else
+    say "Removed Pinger files from $CONFIG_DIR (left the directory because it has other files)"
+  fi
+  if [ -f "$INSTALLED_BIN" ]; then
+    rm -f "$INSTALLED_BIN" && say "Removed $INSTALLED_BIN"
+  fi
+  say "Pinger is uninstalled. You can remove the device on $DASHBOARD_URL if you no longer need it."
+}
+
+usage() {
+  cat <<EOF
+pinger $PINGER_VERSION: heartbeat client for Pinger (https://usepinger.com)
+
+Usage: pinger <command>
+
+Commands:
+  set-id <Device ID>  Save a Device ID, clear any halted state, restart the
+                      background service and send a test ping.
+  ping                Send one ping now and show the result.
+  status              Show the Device ID, state, last ping and ping interval.
+  start               Start the background service.
+  stop                Stop the background service until 'pinger start'.
+  uninstall [--yes]   Remove the background service, this CLI and its config.
+  version             Print the version.
+  help                Show this help.
+
+The ping interval is set by the server. If the server rejects the Device ID
+(HTTP 401 or 403), pinging halts until you run: pinger set-id <Device ID>
+Find your Device ID at $DASHBOARD_URL
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    help | -h | --help) usage; return 0 ;;
+    version | -v | --version) say "pinger $PINGER_VERSION"; return 0 ;;
+  esac
+  init
+  case "$cmd" in
+    set-id) cmd_set_id "$@" ;;
+    ping) cmd_ping "$@" ;;
+    status) cmd_status "$@" ;;
+    start) cmd_start "$@" ;;
+    stop) cmd_stop "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    daemon) cmd_daemon "$@" ;;
+    *)
+      err "unknown command '$cmd'"
+      usage >&2
+      return 1
+      ;;
+  esac
+}
+
+main "$@"
+exit $?

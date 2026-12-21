@@ -1,2 +1,121 @@
-# install
-One-line installer and CLI daemon for Pinger on macOS and Linux
+# Pinger installer for macOS and Linux
+
+One-line installer and lightweight CLI/background service for [Pinger](https://usepinger.com).
+It pings `https://api.usepinger.com/v1/ping` so your Mac or Linux machine shows as **UP** on
+the [dashboard](https://usepinger.com/dashboard), and you get alerted when it stops.
+
+## Install
+
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)"
+```
+
+The installer asks for your **Device ID** (the 12-character ID shown on the dashboard, for
+example `ab23cd45ef67`). To pass it without a prompt:
+
+```bash
+PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)"
+# or
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)" -- --device-id ab23cd45ef67
+```
+
+Requirements: macOS or Linux, `bash` (macOS's built-in bash 3.2 is fine) and `curl`. No Node,
+Python or jq is needed.
+
+### What the installer does
+
+1. Checks that you are on macOS or Linux.
+2. Reads the Device ID from `--device-id`, `PINGER_DEVICE_ID`, or a prompt (it reads from your
+   terminal, so it works with `curl | bash` too). The ID is trimmed, lowercased and validated.
+3. Installs the `pinger` CLI to `~/.local/bin/pinger` and prints a hint if `~/.local/bin` is not
+   on your `PATH`.
+4. Saves the Device ID to `~/.config/pinger/config` and clears any previous halted state.
+5. Sends one test ping right away and prints the result, so the device should flip to **UP**.
+6. Registers and starts a background service:
+   - **macOS:** launchd agent `~/Library/LaunchAgents/com.usepinger.pinger.plist` (starts at
+     login, restarted only if it crashes).
+   - **Linux:** systemd user service `~/.config/systemd/user/pinger.service`, enabled with
+     `systemctl --user`. To keep pinging while you are logged out (for example on a server),
+     run `sudo loginctl enable-linger $USER`. Without a systemd user session, pinger runs as a
+     background process and the installer prints a `crontab` `@reboot` line that starts it at
+     boot.
+
+Re-running the installer upgrades the CLI and updates the Device ID. Use `--no-service` (or
+`PINGER_SKIP_SERVICE=1`) to install the CLI and config without a background service.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `pinger set-id <Device ID>` | Save a new Device ID, clear any halted state, restart the background service and send a test ping. |
+| `pinger ping` | Send one ping now and print the HTTP status and the next interval. |
+| `pinger status` | Show the Device ID, whether pinging is running, stopped or halted (and why), the last ping, the ping interval and the service state. |
+| `pinger start` | Start the background service. |
+| `pinger stop` | Stop the background service. It stays stopped after a reboot until `pinger start`. |
+| `pinger uninstall [--yes]` | Remove the background service, the CLI and its configuration. |
+| `pinger version` | Print the version. |
+| `pinger help` | Show help. |
+
+The Device ID is not a secret; `pinger status` always shows it in full.
+
+### Ping interval
+
+The server decides how often to ping. Each accepted ping returns `pingIntervalSeconds`
+(between 60 and 86400, default 300), and pinger waits that long before the next one. You set
+the interval for the device on the dashboard, not in the CLI.
+
+Network errors, timeouts and server errors (5xx, 429) never stop pinging; pinger just tries
+again after the current interval.
+
+## Recovering after a rejected Device ID (401/403)
+
+If the server answers **401** or **403** (for example, the device was deleted or its Device ID
+was rotated), pinger stops immediately: it records the halt in `~/.config/pinger/state`, stops
+the background service and sends no more pings, including after a reboot. `pinger status`
+shows the HTTP status, reason and time of the halt.
+
+To recover, copy the Device ID from the [dashboard](https://usepinger.com/dashboard) and run:
+
+```bash
+pinger set-id <Device ID>
+```
+
+This clears the halt, restarts the background service and sends a test ping. You don't need to
+reinstall. If the Device ID didn't change, run `pinger set-id` with the same ID.
+
+## Uninstall
+
+```bash
+pinger uninstall
+```
+
+This removes the launchd agent or systemd unit, `~/.local/bin/pinger` and `~/.config/pinger/`.
+Add `--yes` to skip the confirmation. You can then delete the device on the dashboard.
+
+## Files
+
+| Path | Contents |
+| --- | --- |
+| `~/.local/bin/pinger` | The CLI. |
+| `~/.config/pinger/config` | `device_id=<Device ID>` (plain text). |
+| `~/.config/pinger/state` | Running/stopped/halted state, halt reason, last ping result and the server-driven ping interval. |
+| `~/.config/pinger/pinger.log` | Service log (kept small automatically). |
+| `~/Library/LaunchAgents/com.usepinger.pinger.plist` | launchd agent (macOS). |
+| `~/.config/systemd/user/pinger.service` | systemd user service (Linux). |
+
+If `XDG_CONFIG_HOME` is set to an absolute path, `~/.config` above becomes `$XDG_CONFIG_HOME`.
+
+## Development
+
+```bash
+bash tests/test.sh
+```
+
+The tests run every scenario against a temporary `HOME`, a local mock API
+(`tests/mock_server.py`, needs `python3`) and stub `launchctl`/`systemctl`/`sleep` commands, so
+they never touch your real launchd/systemd session, config or the production API. They cover
+install, the server-driven interval, halting on 401/403, recovery with `set-id`, `status`, and
+retries on network/5xx/429 errors.
+
+Environment variables for testing: `PINGER_API_URL` (API endpoint), `PINGER_CLI_URL` (where
+`install.sh` downloads the CLI), `PINGER_SKIP_SERVICE=1` (no background service).

@@ -1,0 +1,790 @@
+#!/usr/bin/env bash
+#
+# Test suite for install.sh and bin/pinger.  Run with: bash tests/test.sh
+#
+# Every test runs with a throwaway HOME (mktemp -d), a minimal environment
+# (env -i), a local mock API (tests/mock_server.py) and stub launchctl,
+# systemctl, loginctl and sleep commands that only log their arguments, so
+# nothing touches the real launchd/systemd session, the real HOME or the real API.
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+TMP_ROOT=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/pinger-tests.XXXXXX")" && pwd -P)
+MOCK_DIR="$TMP_ROOT/mock"
+FAKEBIN="$TMP_ROOT/fakebin"
+NL='
+'
+PASS=0
+FAIL=0
+FAILED=""
+CURRENT=""
+MOCK_PID=""
+
+ID1=ab23cd45ef67
+ID2=zz98yx76wv54
+ID3=hjkmnpqrstuv
+
+cleanup() {
+  if [ -n "$MOCK_PID" ]; then
+    kill "$MOCK_PID" 2>/dev/null
+    wait "$MOCK_PID" 2>/dev/null
+  fi
+  case "$TMP_ROOT" in */pinger-tests.*) rm -rf "$TMP_ROOT" ;; esac
+}
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------
+# Assertions
+# ---------------------------------------------------------------------------
+
+ok() {
+  PASS=$((PASS + 1))
+  printf '  ok    %s\n' "$1"
+}
+
+bad() {
+  FAIL=$((FAIL + 1))
+  FAILED="$FAILED$NL  [$CURRENT] $1"
+  printf '  FAIL  %s\n' "$1"
+  if [ -n "${2:-}" ]; then printf '%s\n' "$2" | sed 's/^/          | /'; fi
+}
+
+check() {
+  local desc="$1"
+  shift
+  if "$@"; then ok "$desc"; else bad "$desc"; fi
+}
+
+assert_eq() {
+  if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected: '$2'${NL}actual:   '$3'"; fi
+}
+
+assert_contains() {
+  case "$2" in
+    *"$3"*) ok "$1" ;;
+    *) bad "$1" "missing: '$3'${NL}in:${NL}$2" ;;
+  esac
+}
+
+assert_not_contains() {
+  case "$2" in
+    *"$3"*) bad "$1" "unexpected: '$3'${NL}in:${NL}$2" ;;
+    *) ok "$1" ;;
+  esac
+}
+
+file_text() { cat "$1" 2>/dev/null; }
+
+begin() {
+  CURRENT="$1"
+  printf '\n%s\n' "$1"
+}
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+write_stubs() {
+  mkdir -p "$FAKEBIN"
+  cat >"$FAKEBIN/launchctl" <<'EOF'
+#!/bin/sh
+echo "launchctl $*" >>"${STUB_LOG:-/dev/null}"
+loaded="${STUB_STATE:?}/launchd-loaded"
+case "$1" in
+  bootstrap | load) : >"$loaded" ;;
+  bootout | unload) if [ -f "$loaded" ]; then rm -f "$loaded"; else exit 3; fi ;;
+  print | list) [ -f "$loaded" ] || exit 113 ;;
+esac
+exit 0
+EOF
+  cat >"$FAKEBIN/systemctl" <<'EOF'
+#!/bin/sh
+echo "systemctl $*" >>"${STUB_LOG:-/dev/null}"
+if [ -n "${STUB_NO_SYSTEMD:-}" ]; then
+  echo "Failed to connect to bus: No medium found" >&2
+  exit 1
+fi
+active="${STUB_STATE:?}/systemd-active"
+verb=""
+for a in "$@"; do
+  case "$a" in -*) ;; *) verb="$a"; break ;; esac
+done
+case "$verb" in
+  start | restart) : >"$active" ;;
+  stop) rm -f "$active" ;;
+  is-active) [ -f "$active" ] || exit 3 ;;
+esac
+exit 0
+EOF
+  cat >"$FAKEBIN/loginctl" <<'EOF'
+#!/bin/sh
+echo "loginctl $*" >>"${STUB_LOG:-/dev/null}"
+echo "Linger=no"
+EOF
+  cat >"$FAKEBIN/sleep" <<'EOF'
+#!/bin/sh
+echo "sleep $*" >>"${STUB_LOG:-/dev/null}"
+exit 0
+EOF
+  chmod +x "$FAKEBIN"/*
+}
+
+start_mock() {
+  local i=0
+  mkdir -p "$MOCK_DIR"
+  python3 "$REPO/tests/mock_server.py" "$MOCK_DIR" "$REPO/bin/pinger" &
+  MOCK_PID=$!
+  while [ ! -s "$MOCK_DIR/port" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -s "$MOCK_DIR/port" ] || {
+    echo "mock server did not start" >&2
+    exit 1
+  }
+  MOCK_BASE="http://127.0.0.1:$(cat "$MOCK_DIR/port")"
+  MOCK_URL="$MOCK_BASE/v1/ping"
+}
+
+mock_set() { echo "$*" >"$MOCK_DIR/response"; }
+mock_count() { if [ -f "$MOCK_DIR/requests.log" ]; then wc -l <"$MOCK_DIR/requests.log" | tr -d ' '; else echo 0; fi; }
+mock_last() { tail -n 1 "$MOCK_DIR/requests.log" 2>/dev/null; }
+mock_reset() {
+  : >"$MOCK_DIR/requests.log"
+  mock_set 200 300
+}
+
+# new_home [Darwin|Linux]: fresh temp HOME, stub state and mock.
+new_home() {
+  H=$(mktemp -d "$TMP_ROOT/home.XXXXXX")
+  mkdir -p "$H/.stub"
+  STUB_LOG="$H/.stub/calls.log"
+  : >"$STUB_LOG"
+  TEST_OS="${1:-Darwin}"
+  PINGER="$H/.local/bin/pinger"
+  CONFIG="$H/.config/pinger/config"
+  STATE="$H/.config/pinger/state"
+  PLIST="$H/Library/LaunchAgents/com.usepinger.pinger.plist"
+  UNIT="$H/.config/systemd/user/pinger.service"
+  mock_reset
+}
+
+# run [VAR=value ...] command [args]: isolated environment for the code under test.
+run() {
+  env -i HOME="$H" PATH="$FAKEBIN:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$TMP_ROOT" \
+    SHELL=/bin/zsh PINGER_OS="$TEST_OS" PINGER_API_URL="$MOCK_URL" \
+    STUB_LOG="$STUB_LOG" STUB_STATE="$H/.stub" "$@"
+}
+
+install_id() {
+  OUT=$(run bash "$REPO/install.sh" --device-id "$1" 2>&1)
+  RC=$?
+}
+
+state_of() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null | tail -n 1; }
+
+state_put() {
+  { grep -v "^$1=" "$STATE" 2>/dev/null; echo "$1=$2"; } >"$STATE.new" && mv "$STATE.new" "$STATE"
+}
+
+stub_calls() { file_text "$STUB_LOG"; }
+clear_stub_log() { : >"$STUB_LOG"; }
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+t_safety() {
+  begin "safety: stubs shadow real service managers, mock is local"
+  local resolved
+  new_home Darwin
+  resolved=$(run sh -c 'command -v launchctl; command -v systemctl; command -v sleep')
+  assert_eq "launchctl, systemctl and sleep resolve to stubs" \
+    "$FAKEBIN/launchctl${NL}$FAKEBIN/systemctl${NL}$FAKEBIN/sleep" "$resolved"
+  assert_contains "mock API is on 127.0.0.1" "$MOCK_URL" "http://127.0.0.1:"
+  assert_contains "temp HOME is under the test root" "$H" "$TMP_ROOT/"
+}
+
+t_syntax() {
+  begin "syntax and portability"
+  check "bash -n install.sh" bash -n "$REPO/install.sh"
+  check "bash -n bin/pinger" bash -n "$REPO/bin/pinger"
+  check "bash -n tests/test.sh" bash -n "$REPO/tests/test.sh"
+  check "bin/pinger is executable" test -x "$REPO/bin/pinger"
+  local hits
+  hits=$(grep -nE 'declare -A|local -A|mapfile|readarray|\$\{[A-Za-z_]+(,,|\^\^)|;;&|\|&|coproc|printf -v .*%\(' \
+    "$REPO/install.sh" "$REPO/bin/pinger")
+  assert_eq "no bash 4+ features in install.sh or bin/pinger" "" "$hits"
+  if command -v shellcheck >/dev/null 2>&1; then
+    check "shellcheck install.sh bin/pinger" shellcheck -S warning "$REPO/install.sh" "$REPO/bin/pinger"
+  else
+    echo "  skip  shellcheck (not installed)"
+  fi
+}
+
+t_cli_basics() {
+  begin "pinger version / help"
+  new_home Darwin
+  OUT=$(run "$REPO/bin/pinger" version)
+  assert_eq "version" "pinger 1.0.0" "$OUT"
+  OUT=$(run "$REPO/bin/pinger" help)
+  for c in "set-id <Device ID>" "ping" "status" "start" "stop" "uninstall" "version"; do
+    assert_contains "help lists '$c'" "$OUT" "  $c"
+  done
+  OUT=$(run "$REPO/bin/pinger" bogus 2>&1)
+  RC=$?
+  assert_eq "unknown command exits 1" 1 "$RC"
+  OUT=$(run PINGER_OS=FreeBSD "$REPO/bin/pinger" status 2>&1)
+  RC=$?
+  assert_eq "unsupported OS exits 1" 1 "$RC"
+  OUT=$(run "$REPO/bin/pinger" ping 2>&1)
+  RC=$?
+  assert_eq "ping without a Device ID exits 1" 1 "$RC"
+  assert_eq "ping without a Device ID sends nothing" 0 "$(mock_count)"
+}
+
+t_install_macos() {
+  begin "install.sh --device-id on macOS (launchd)"
+  new_home Darwin
+  install_id "$ID1"
+  assert_eq "installer exits 0" 0 "$RC"
+  check "CLI installed and executable" test -x "$PINGER"
+  check "installed CLI matches bin/pinger" cmp -s "$PINGER" "$REPO/bin/pinger"
+  assert_contains "config has plain-text Device ID" "$(file_text "$CONFIG")" "device_id=$ID1"
+  assert_eq "state is active" active "$(state_of state)"
+  assert_eq "server interval stored" 300 "$(state_of ping_interval_seconds)"
+  check "LaunchAgent plist written" test -f "$PLIST"
+  local plist
+  plist=$(file_text "$PLIST")
+  assert_contains "plist label" "$plist" "<string>com.usepinger.pinger</string>"
+  assert_contains "plist runs '$PINGER daemon'" "$plist" "<string>$PINGER</string>"
+  assert_contains "plist RunAtLoad" "$plist" "<key>RunAtLoad</key>"
+  assert_contains "plist KeepAlive only on failure" "$plist" "<key>SuccessfulExit</key>"
+  assert_contains "plist passes API override" "$plist" "<string>$MOCK_URL</string>"
+  assert_contains "plist logs to config dir" "$plist" "<string>$H/.config/pinger/pinger.log</string>"
+  if [ -x /usr/bin/plutil ]; then check "plist passes plutil -lint" /usr/bin/plutil -lint -s "$PLIST"; fi
+  assert_contains "launchctl bootstrap called" "$(stub_calls)" \
+    "launchctl bootstrap gui/$(id -u) $PLIST"
+  assert_not_contains "systemctl never called on macOS" "$(stub_calls)" "systemctl"
+  assert_eq "exactly one test ping sent" 1 "$(mock_count)"
+  local req
+  req=$(mock_last)
+  assert_contains "ping has X-Device-Id header" "$req" "x-device-id=$ID1"
+  assert_contains "ping body has deviceId" "$req" "\"deviceId\":\"$ID1\""
+  assert_contains "ping body has source macos" "$req" '"source":"macos"'
+  assert_contains "ping body has appVersion" "$req" '"appVersion":"1.0.0"'
+  assert_contains "ping body has osVersion" "$req" '"osVersion":"'
+  assert_contains "ping body has ISO timestamp" "$req" '"timestamp":"20'
+  assert_contains "ping goes to /v1/ping" "$req" "POST /v1/ping "
+  assert_contains "installer reports accepted ping" "$OUT" "OK: ping accepted"
+  assert_contains "installer reports success" "$OUT" "Pinger is installed and running."
+  assert_contains "installer prints PATH hint" "$OUT" "is not on your PATH"
+  assert_contains "PATH hint targets ~/.zshrc" "$OUT" ">> ~/.zshrc"
+}
+
+t_install_linux() {
+  begin "install.sh --device-id=<id> on Linux (systemd --user)"
+  new_home Linux
+  OUT=$(run bash "$REPO/install.sh" "--device-id=$ID1" 2>&1)
+  RC=$?
+  assert_eq "installer exits 0" 0 "$RC"
+  check "systemd unit written" test -f "$UNIT"
+  local unit
+  unit=$(file_text "$UNIT")
+  assert_contains "unit runs daemon" "$unit" "\"$PINGER\" daemon"
+  assert_contains "unit restarts only on failure" "$unit" "Restart=on-failure"
+  assert_contains "unit passes API override" "$unit" "PINGER_API_URL=$MOCK_URL"
+  assert_contains "unit WantedBy default.target" "$unit" "WantedBy=default.target"
+  assert_contains "systemctl daemon-reload" "$(stub_calls)" "systemctl --user daemon-reload"
+  assert_contains "systemctl enable" "$(stub_calls)" "systemctl --user enable pinger.service"
+  assert_contains "systemctl restart" "$(stub_calls)" "systemctl --user restart pinger.service"
+  assert_not_contains "launchctl never called on Linux" "$(stub_calls)" "launchctl"
+  assert_eq "one test ping" 1 "$(mock_count)"
+  assert_contains "ping body has source linux" "$(mock_last)" '"source":"linux"'
+  assert_contains "linger hint printed" "$OUT" "loginctl enable-linger"
+}
+
+t_install_id_sources() {
+  begin "install.sh Device ID sources and validation"
+  new_home Darwin
+  OUT=$(run PINGER_DEVICE_ID="  AB23CD45EF67 " bash "$REPO/install.sh" 2>&1)
+  RC=$?
+  assert_eq "PINGER_DEVICE_ID install exits 0" 0 "$RC"
+  assert_contains "env Device ID trimmed and lowercased" "$(file_text "$CONFIG")" "device_id=$ID1"
+
+  new_home Darwin
+  OUT=$(run bash "$REPO/install.sh" --device-id abc 2>&1)
+  RC=$?
+  assert_eq "too-short Device ID rejected" 1 "$RC"
+  assert_contains "clear invalid Device ID message" "$OUT" "Invalid Device ID 'abc'"
+  check "nothing installed for invalid Device ID" test ! -e "$PINGER"
+  OUT=$(run bash "$REPO/install.sh" --device-id ab23cd45ef6o 2>&1)
+  RC=$?
+  assert_eq "Device ID with ambiguous 'o' rejected" 1 "$RC"
+  assert_eq "no ping for invalid Device IDs" 0 "$(mock_count)"
+
+  new_home Darwin
+  printf 'not-valid\n  ZZ98YX76WV54  \n' >"$H/tty"
+  OUT=$(run PINGER_TTY="$H/tty" bash "$REPO/install.sh" 2>&1)
+  RC=$?
+  assert_eq "interactive install exits 0" 0 "$RC"
+  assert_contains "invalid prompt answer is re-prompted" "$OUT" "'not-valid' is not a valid Device ID"
+  assert_contains "prompted Device ID normalized and saved" "$(file_text "$CONFIG")" "device_id=$ID2"
+  assert_contains "prompted Device ID used for ping" "$(mock_last)" "x-device-id=$ID2"
+
+  new_home Darwin
+  OUT=$(run PINGER_TTY=/nonexistent/tty bash "$REPO/install.sh" 2>&1)
+  RC=$?
+  assert_eq "no Device ID and no terminal fails" 1 "$RC"
+  assert_contains "explains how to pass a Device ID" "$OUT" "PINGER_DEVICE_ID=<Device ID>"
+
+  new_home Darwin
+  OUT=$(run PINGER_CLI_URL="$MOCK_BASE/cli" /bin/bash -c "$(cat "$REPO/install.sh")" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "bash -c \"\$(curl ...)\" --device-id form exits 0" 0 "$RC"
+  assert_contains "bash -c form saves Device ID" "$(file_text "$CONFIG")" "device_id=$ID1"
+
+  new_home Darwin
+  OUT=$(run PINGER_CLI_URL="$MOCK_BASE/cli" bash -s -- --device-id "$ID2" <"$REPO/install.sh" 2>&1)
+  RC=$?
+  assert_eq "piped (curl | bash -s) form exits 0" 0 "$RC"
+  assert_contains "piped form saves Device ID" "$(file_text "$CONFIG")" "device_id=$ID2"
+}
+
+t_install_download() {
+  begin "install.sh downloads the CLI when run outside a checkout"
+  new_home Darwin
+  mkdir -p "$H/dl"
+  cp "$REPO/install.sh" "$H/dl/install.sh"
+  OUT=$(run PINGER_CLI_URL="$MOCK_BASE/cli" bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "installer exits 0" 0 "$RC"
+  assert_contains "reports download" "$OUT" "Downloading the pinger CLI from $MOCK_BASE/cli"
+  check "downloaded CLI matches bin/pinger" cmp -s "$PINGER" "$REPO/bin/pinger"
+
+  new_home Darwin
+  mkdir -p "$H/dl"
+  cp "$REPO/install.sh" "$H/dl/install.sh"
+  OUT=$(run PINGER_CLI_URL="$MOCK_BASE/missing" bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "failed download aborts" 1 "$RC"
+  check "nothing installed after failed download" test ! -e "$PINGER"
+}
+
+t_reinstall() {
+  begin "re-running install.sh upgrades and updates the Device ID"
+  new_home Darwin
+  install_id "$ID1"
+  state_put state halted
+  state_put halted_http_status 401
+  state_put halted_reason "Invalid Device ID"
+  echo "# old" >>"$PINGER"
+  clear_stub_log
+  install_id "$ID2"
+  assert_eq "re-install exits 0" 0 "$RC"
+  assert_contains "reports upgrade" "$OUT" "Upgraded $PINGER"
+  check "CLI replaced with current version" cmp -s "$PINGER" "$REPO/bin/pinger"
+  assert_contains "Device ID updated" "$(file_text "$CONFIG")" "device_id=$ID2"
+  assert_eq "halted state cleared" active "$(state_of state)"
+  assert_eq "halted metadata removed" "" "$(state_of halted_http_status)"
+  assert_contains "service reloaded" "$(stub_calls)" "launchctl bootstrap"
+  assert_contains "test ping uses new Device ID" "$(mock_last)" "x-device-id=$ID2"
+
+  OUT=$(run PINGER_TTY=/nonexistent/tty bash "$REPO/install.sh" 2>&1)
+  RC=$?
+  assert_eq "non-interactive re-install without an ID keeps the existing one" 0 "$RC"
+  assert_contains "existing Device ID reused" "$OUT" "Keeping the existing Device ID $ID2"
+}
+
+t_interval() {
+  begin "HTTP 200 stores the server-driven interval; daemon sleeps for it"
+  new_home Darwin
+  install_id "$ID1"
+  mock_set 200 120
+  OUT=$(run "$PINGER" ping 2>&1)
+  RC=$?
+  assert_eq "ping exits 0" 0 "$RC"
+  assert_contains "ping prints HTTP status and interval" "$OUT" "HTTP 200 accepted; next ping in 120s"
+  assert_eq "interval 120 stored" 120 "$(state_of ping_interval_seconds)"
+  mock_set 200 900
+  run "$PINGER" ping >/dev/null 2>&1
+  assert_eq "changed interval 900 stored" 900 "$(state_of ping_interval_seconds)"
+  mock_set 200 5
+  run "$PINGER" ping >/dev/null 2>&1
+  assert_eq "interval below 60 clamped" 60 "$(state_of ping_interval_seconds)"
+  mock_set 200 999999
+  run "$PINGER" ping >/dev/null 2>&1
+  assert_eq "interval above 86400 clamped" 86400 "$(state_of ping_interval_seconds)"
+
+  mock_set 200 600
+  state_put last_ping_epoch 0
+  clear_stub_log
+  local before
+  before=$(mock_count)
+  OUT=$(run PINGER_DAEMON_MAX_LOOPS=3 "$PINGER" daemon 2>&1)
+  RC=$?
+  assert_eq "daemon exits 0 after max loops" 0 "$RC"
+  assert_eq "daemon sent 3 pings" $((before + 3)) "$(mock_count)"
+  assert_eq "daemon slept the server interval between pings" \
+    "sleep 600${NL}sleep 600" "$(grep '^sleep' "$STUB_LOG")"
+  check "daemon removed its pid file" test ! -e "$H/.config/pinger/daemon.pid"
+
+  mock_set 200 1200
+  clear_stub_log
+  run PINGER_DAEMON_MAX_LOOPS=2 "$PINGER" daemon >/dev/null 2>&1
+  check "daemon waits out the rest of the interval after a restart" \
+    grep -Eq '^sleep (59[0-9]|600)$' "$STUB_LOG"
+  assert_contains "daemon uses the updated interval" "$(stub_calls)" "sleep 1200"
+  assert_eq "updated interval stored" 1200 "$(state_of ping_interval_seconds)"
+  assert_not_contains "no service stop for 200s" "$(stub_calls)" "bootout"
+}
+
+# halt_checks <status> <expected reason> <expected stop call>: shared post-halt assertions.
+halt_checks() {
+  local status="$1" reason="$2" stop_call="$3" before
+  assert_eq "state halted" halted "$(state_of state)"
+  assert_eq "halted HTTP status recorded" "$status" "$(state_of halted_http_status)"
+  assert_eq "halted reason recorded" "$reason" "$(state_of halted_reason)"
+  check "halted timestamp recorded" test -n "$(state_of halted_at)"
+  assert_contains "service stopped ($stop_call)" "$(stub_calls)" "$stop_call"
+
+  mock_set 200 300
+  before=$(mock_count)
+  clear_stub_log
+  OUT=$(run "$PINGER" ping 2>&1)
+  RC=$?
+  assert_eq "pinger ping refuses while halted (exit 2)" 2 "$RC"
+  assert_contains "halted notice explains recovery" "$OUT" "pinger set-id <Device ID>"
+  OUT=$(run "$PINGER" daemon 2>&1)
+  RC=$?
+  assert_eq "daemon exits 0 immediately while halted" 0 "$RC"
+  run PINGER_DAEMON_MAX_LOOPS=5 "$PINGER" daemon >/dev/null 2>&1
+  OUT=$(run "$PINGER" start 2>&1)
+  RC=$?
+  assert_eq "pinger start refuses while halted (exit 2)" 2 "$RC"
+  assert_eq "no requests while halted" "$before" "$(mock_count)"
+  assert_not_contains "service not restarted while halted" "$(stub_calls)" "bootstrap"
+  assert_not_contains "systemd service not restarted while halted" "$(stub_calls)" "restart"
+  assert_contains "daemon logs why it is not pinging" "$(file_text "$H/.config/pinger/pinger.log")" "pinging is halted"
+}
+
+t_halt_401_ping() {
+  begin "HTTP 401 from 'pinger ping' halts immediately (macOS)"
+  new_home Darwin
+  install_id "$ID1"
+  mock_set 401
+  clear_stub_log
+  local before
+  before=$(mock_count)
+  OUT=$(run "$PINGER" ping 2>&1)
+  RC=$?
+  assert_eq "ping exits 2 on 401" 2 "$RC"
+  assert_eq "exactly one request" $((before + 1)) "$(mock_count)"
+  assert_contains "reports rejection" "$OUT" "ERROR: the server rejected Device ID $ID1 (HTTP 401: Invalid Device ID)"
+  halt_checks 401 "Invalid Device ID" "launchctl bootout gui/$(id -u)/com.usepinger.pinger"
+}
+
+t_halt_403_daemon() {
+  begin "HTTP 403 inside the daemon halts immediately (macOS)"
+  new_home Darwin
+  install_id "$ID1"
+  mock_set 403
+  state_put last_ping_epoch 0
+  clear_stub_log
+  local before
+  before=$(mock_count)
+  OUT=$(run PINGER_DAEMON_MAX_LOOPS=5 "$PINGER" daemon 2>&1)
+  RC=$?
+  assert_eq "daemon exits 0 after halt (no KeepAlive relaunch)" 0 "$RC"
+  assert_eq "daemon made exactly one request" $((before + 1)) "$(mock_count)"
+  assert_not_contains "daemon did not sleep after the rejection" "$(stub_calls)" "sleep"
+  check "daemon removed its pid file" test ! -e "$H/.config/pinger/daemon.pid"
+  halt_checks 403 "Forbidden" "launchctl bootout gui/$(id -u)/com.usepinger.pinger"
+}
+
+t_halt_linux() {
+  begin "HTTP 401 in the daemon and 403 from 'pinger ping' halt on Linux"
+  new_home Linux
+  install_id "$ID1"
+  mock_set 401
+  state_put last_ping_epoch 0
+  clear_stub_log
+  local before
+  before=$(mock_count)
+  run PINGER_DAEMON_MAX_LOOPS=5 "$PINGER" daemon >/dev/null 2>&1
+  assert_eq "daemon made exactly one request" $((before + 1)) "$(mock_count)"
+  halt_checks 401 "Invalid Device ID" "systemctl --user stop --no-block pinger.service"
+
+  new_home Linux
+  install_id "$ID1"
+  mock_set 403
+  clear_stub_log
+  OUT=$(run "$PINGER" ping 2>&1)
+  RC=$?
+  assert_eq "ping exits 2 on 403" 2 "$RC"
+  halt_checks 403 "Forbidden" "systemctl --user stop pinger.service"
+}
+
+t_set_id() {
+  begin "pinger set-id recovers from a halt"
+  new_home Darwin
+  install_id "$ID1"
+  mock_set 401
+  run "$PINGER" ping >/dev/null 2>&1
+  assert_eq "precondition: halted" halted "$(state_of state)"
+
+  mock_set 200 240
+  clear_stub_log
+  local before
+  before=$(mock_count)
+  OUT=$(run "$PINGER" set-id "  ZZ98YX76WV54 " 2>&1)
+  RC=$?
+  assert_eq "set-id exits 0" 0 "$RC"
+  assert_contains "Device ID updated (normalized)" "$(file_text "$CONFIG")" "device_id=$ID2"
+  assert_eq "state active" active "$(state_of state)"
+  assert_eq "halted metadata cleared" "" "$(state_of halted_reason)$(state_of halted_http_status)$(state_of halted_at)"
+  assert_contains "reports cleared halt" "$OUT" "Cleared the halted state"
+  assert_contains "reports test ping result" "$OUT" "HTTP 200 accepted; next ping in 240s"
+  assert_contains "service restarted" "$(stub_calls)" "launchctl bootstrap gui/$(id -u) $PLIST"
+  assert_eq "one test ping" $((before + 1)) "$(mock_count)"
+  assert_contains "test ping uses new Device ID" "$(mock_last)" "x-device-id=$ID2"
+
+  state_put last_ping_epoch 0
+  before=$(mock_count)
+  run PINGER_DAEMON_MAX_LOOPS=2 "$PINGER" daemon >/dev/null 2>&1
+  assert_eq "daemon resumes pinging" $((before + 2)) "$(mock_count)"
+  assert_eq "resumed pings all use the new Device ID" 0 \
+    "$(tail -n 2 "$MOCK_DIR/requests.log" | grep -vc "x-device-id=$ID2")"
+
+  before=$(mock_count)
+  OUT=$(run "$PINGER" set-id "not-an-id" 2>&1)
+  RC=$?
+  assert_eq "invalid set-id exits 1" 1 "$RC"
+  assert_contains "invalid set-id explains format" "$OUT" "12 characters"
+  assert_contains "invalid set-id keeps Device ID" "$(file_text "$CONFIG")" "device_id=$ID2"
+  OUT=$(run "$PINGER" set-id 2>&1)
+  RC=$?
+  assert_eq "empty set-id exits 1" 1 "$RC"
+  assert_eq "no request for invalid set-id" "$before" "$(mock_count)"
+
+  mock_set 401
+  clear_stub_log
+  OUT=$(run "$PINGER" set-id "$ID3" 2>&1)
+  RC=$?
+  assert_eq "set-id with a rejected Device ID exits 2" 2 "$RC"
+  assert_eq "halted again" halted "$(state_of state)"
+  assert_not_contains "service not started for a rejected Device ID" "$(stub_calls)" "bootstrap"
+}
+
+t_status() {
+  begin "pinger status"
+  new_home Darwin
+  install_id "$ID1"
+  OUT=$(run "$PINGER" status 2>&1)
+  assert_contains "plain-text Device ID" "$OUT" "Device ID:      $ID1"
+  assert_contains "running" "$OUT" "State:          running"
+  assert_contains "last ping status" "$OUT" "(HTTP 200, accepted)"
+  assert_contains "server interval" "$OUT" "Ping interval:  300s (set by server)"
+  assert_contains "service state" "$OUT" "launchd agent com.usepinger.pinger loaded"
+  assert_contains "config path" "$OUT" "Config:         $CONFIG"
+
+  mock_set 401
+  run "$PINGER" ping >/dev/null 2>&1
+  OUT=$(run "$PINGER" status 2>&1)
+  assert_contains "Device ID still plain text when halted" "$OUT" "Device ID:      $ID1"
+  assert_contains "halted with reason" "$OUT" "State:          halted (HTTP 401: Invalid Device ID"
+  assert_contains "service unloaded" "$OUT" "launchd agent com.usepinger.pinger not loaded"
+
+  mock_set 200 300
+  run "$PINGER" set-id "$ID1" >/dev/null 2>&1
+  run "$PINGER" stop >/dev/null 2>&1
+  OUT=$(run "$PINGER" status 2>&1)
+  assert_contains "stopped" "$OUT" "State:          stopped"
+
+  new_home Linux
+  OUT=$(run "$REPO/bin/pinger" status 2>&1)
+  assert_contains "status before setup" "$OUT" "Device ID:      not set"
+  assert_contains "no ping yet" "$OUT" "Last ping:      never"
+  install_id "$ID2"
+  OUT=$(run "$PINGER" status 2>&1)
+  assert_contains "Linux service state" "$OUT" "systemd user service pinger.service active"
+  assert_contains "Linux running" "$OUT" "State:          running"
+}
+
+t_transient() {
+  begin "network errors, 500 and 429 do not halt"
+  new_home Darwin
+  install_id "$ID1"
+  mock_set 200 120
+  run "$PINGER" ping >/dev/null 2>&1
+  clear_stub_log
+
+  OUT=$(run PINGER_API_URL=http://127.0.0.1:1/v1/ping "$PINGER" ping 2>&1)
+  RC=$?
+  assert_eq "network error: ping exits 1" 1 "$RC"
+  assert_contains "network error reported" "$OUT" "network error (could not connect to server)"
+  assert_eq "network error: not halted" active "$(state_of state)"
+
+  state_put last_ping_epoch 0
+  OUT=$(run PINGER_API_URL=http://127.0.0.1:1/v1/ping PINGER_DAEMON_MAX_LOOPS=3 "$PINGER" daemon 2>&1)
+  RC=$?
+  assert_eq "daemon keeps going through network errors" 0 "$RC"
+  assert_eq "daemon retried at the current interval" "sleep 120${NL}sleep 120" "$(grep '^sleep' "$STUB_LOG")"
+  assert_eq "network errors: still not halted" active "$(state_of state)"
+
+  local code before
+  for code in 500 429; do
+    mock_set "$code"
+    before=$(mock_count)
+    OUT=$(run "$PINGER" ping 2>&1)
+    RC=$?
+    assert_eq "HTTP $code: ping exits 1" 1 "$RC"
+    assert_contains "HTTP $code reported" "$OUT" "HTTP $code"
+    state_put last_ping_epoch 0
+    run PINGER_DAEMON_MAX_LOOPS=3 "$PINGER" daemon >/dev/null 2>&1
+    assert_eq "HTTP $code: daemon kept pinging" $((before + 4)) "$(mock_count)"
+    assert_eq "HTTP $code: not halted" active "$(state_of state)"
+    assert_eq "HTTP $code: interval unchanged" 120 "$(state_of ping_interval_seconds)"
+  done
+  assert_not_contains "service never stopped for transient errors" "$(stub_calls)" "bootout"
+}
+
+t_stop_start() {
+  begin "pinger stop / start"
+  new_home Darwin
+  install_id "$ID1"
+  clear_stub_log
+  OUT=$(run "$PINGER" stop 2>&1)
+  assert_eq "stop sets state stopped" stopped "$(state_of state)"
+  assert_contains "stop unloads launchd job" "$(stub_calls)" "launchctl bootout"
+  local before
+  before=$(mock_count)
+  run PINGER_DAEMON_MAX_LOOPS=3 "$PINGER" daemon >/dev/null 2>&1
+  assert_eq "daemon does not ping while stopped" "$before" "$(mock_count)"
+  clear_stub_log
+  OUT=$(run "$PINGER" start 2>&1)
+  RC=$?
+  assert_eq "start exits 0" 0 "$RC"
+  assert_eq "start sets state active" active "$(state_of state)"
+  assert_contains "start loads launchd job" "$(stub_calls)" "launchctl bootstrap"
+}
+
+t_uninstall() {
+  begin "pinger uninstall"
+  new_home Darwin
+  install_id "$ID1"
+  OUT=$(run PINGER_TTY=/nonexistent/tty "$PINGER" uninstall 2>&1)
+  RC=$?
+  assert_eq "uninstall without --yes and no terminal refuses" 1 "$RC"
+  check "CLI still present" test -x "$PINGER"
+  clear_stub_log
+  OUT=$(run "$PINGER" uninstall --yes 2>&1)
+  RC=$?
+  assert_eq "uninstall --yes exits 0" 0 "$RC"
+  check "CLI removed" test ! -e "$PINGER"
+  check "config dir removed" test ! -e "$H/.config/pinger"
+  check "plist removed" test ! -e "$PLIST"
+  assert_contains "launchd job unloaded" "$(stub_calls)" "launchctl bootout"
+
+  new_home Linux
+  install_id "$ID1"
+  clear_stub_log
+  OUT=$(run "$PINGER" uninstall --yes 2>&1)
+  RC=$?
+  assert_eq "Linux uninstall exits 0" 0 "$RC"
+  check "unit removed" test ! -e "$UNIT"
+  assert_contains "unit disabled" "$(stub_calls)" "systemctl --user disable pinger.service"
+  assert_contains "service stopped" "$(stub_calls)" "systemctl --user stop pinger.service"
+}
+
+t_background_fallback() {
+  begin "Linux without a systemd user session falls back to a background process"
+  new_home Linux
+  OUT=$(run STUB_NO_SYSTEMD=1 PINGER_DAEMON_MAX_LOOPS=1 bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "installer exits 0" 0 "$RC"
+  assert_contains "explains the fallback" "$OUT" "no systemd user session is available"
+  assert_contains "suggests cron @reboot" "$OUT" "@reboot \"$PINGER\" daemon"
+  check "no unit file written" test ! -e "$UNIT"
+  local i=0
+  while { [ "$(mock_count)" -lt 2 ] || [ -e "$H/.config/pinger/daemon.pid" ]; } && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  assert_eq "background daemon pinged" 2 "$(mock_count)"
+  check "background daemon exited and removed its pid file" test ! -e "$H/.config/pinger/daemon.pid"
+}
+
+t_skip_service_and_xdg() {
+  begin "PINGER_SKIP_SERVICE / --no-service and XDG_CONFIG_HOME"
+  new_home Darwin
+  OUT=$(run bash "$REPO/install.sh" --device-id "$ID1" --no-service 2>&1)
+  RC=$?
+  assert_eq "--no-service install exits 0" 0 "$RC"
+  assert_eq "no launchctl calls" "" "$(grep launchctl "$STUB_LOG")"
+  check "no plist written" test ! -e "$PLIST"
+  assert_eq "test ping still sent" 1 "$(mock_count)"
+
+  new_home Darwin
+  OUT=$(run XDG_CONFIG_HOME="$H/xdg" bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "XDG install exits 0" 0 "$RC"
+  assert_contains "config under XDG_CONFIG_HOME" "$(file_text "$H/xdg/pinger/config")" "device_id=$ID1"
+  assert_contains "plist pins the config dir for launchd" "$(file_text "$PLIST")" "<string>$H/xdg/pinger</string>"
+}
+
+t_real_env_untouched() {
+  begin "real environment untouched"
+  assert_eq "real LaunchAgent plist state unchanged" "$REAL_PLIST_BEFORE" "$(ls -l "$REAL_HOME/Library/LaunchAgents/com.usepinger.pinger.plist" 2>&1)"
+  assert_eq "real ~/.config/pinger state unchanged" "$REAL_CONFIG_BEFORE" "$(ls -la "$REAL_HOME/.config/pinger" 2>&1)"
+  assert_eq "real ~/.local/bin/pinger state unchanged" "$REAL_BIN_BEFORE" "$(ls -l "$REAL_HOME/.local/bin/pinger" 2>&1)"
+}
+
+# ---------------------------------------------------------------------------
+
+command -v python3 >/dev/null 2>&1 || {
+  echo "python3 is required for the mock API server" >&2
+  exit 1
+}
+command -v curl >/dev/null 2>&1 || {
+  echo "curl is required" >&2
+  exit 1
+}
+
+REAL_HOME="$HOME"
+REAL_PLIST_BEFORE=$(ls -l "$REAL_HOME/Library/LaunchAgents/com.usepinger.pinger.plist" 2>&1)
+REAL_CONFIG_BEFORE=$(ls -la "$REAL_HOME/.config/pinger" 2>&1)
+REAL_BIN_BEFORE=$(ls -l "$REAL_HOME/.local/bin/pinger" 2>&1)
+
+write_stubs
+start_mock
+echo "Pinger tests (mock API at $MOCK_URL, temp root $TMP_ROOT)"
+
+t_safety
+t_syntax
+t_cli_basics
+t_install_macos
+t_install_linux
+t_install_id_sources
+t_install_download
+t_reinstall
+t_interval
+t_halt_401_ping
+t_halt_403_daemon
+t_halt_linux
+t_set_id
+t_status
+t_transient
+t_stop_start
+t_uninstall
+t_background_fallback
+t_skip_service_and_xdg
+t_real_env_untouched
+
+echo
+echo "========================================"
+if [ "$FAIL" -eq 0 ]; then
+  echo "PASS: $PASS checks passed, 0 failed"
+  exit 0
+fi
+echo "FAIL: $FAIL of $((PASS + FAIL)) checks failed:$FAILED"
+exit 1
