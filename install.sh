@@ -2,7 +2,7 @@
 #
 # Pinger installer for macOS and Linux (https://usepinger.com).
 #
-# Last updated: 2026-12-22 08:00 CST
+# Last updated: 2026-12-22 14:13 CST
 #
 #   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)"
 #

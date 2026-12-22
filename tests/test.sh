@@ -214,6 +214,10 @@ t_syntax() {
   hits=$(grep -nE 'declare -A|local -A|mapfile|readarray|\$\{[A-Za-z_]+(,,|\^\^)|;;&|\|&|coproc|printf -v .*%\(' \
     "$REPO/install.sh" "$REPO/bin/pinger")
   assert_eq "no bash 4+ features in install.sh or bin/pinger" "" "$hits"
+  assert_contains "default ping endpoint is ping.usepinger.com" \
+    "$(grep '^DEFAULT_API_URL=' "$REPO/bin/pinger")" 'DEFAULT_API_URL="https://ping.usepinger.com/v1/ping"'
+  hits=$(grep -rn 'api\.usepinger\.com/v1/ping' "$REPO/install.sh" "$REPO/bin" "$REPO/README.md")
+  assert_eq "no references to the old api.usepinger.com ping endpoint" "" "$hits"
   if command -v shellcheck >/dev/null 2>&1; then
     check "shellcheck install.sh bin/pinger" shellcheck -S warning "$REPO/install.sh" "$REPO/bin/pinger"
   else

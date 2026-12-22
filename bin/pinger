@@ -2,7 +2,7 @@
 #
 # pinger: lightweight heartbeat client for Pinger (https://usepinger.com).
 #
-# Sends POST https://api.usepinger.com/v1/ping on the interval chosen by the
+# Sends POST https://ping.usepinger.com/v1/ping on the interval chosen by the
 # server. If the server rejects the Device ID (HTTP 401 or 403), all scheduled
 # pings halt until the user runs `pinger set-id <Device ID>`.
 #
@@ -11,7 +11,7 @@
 # the file can be replaced or removed while a copy of it is running.
 
 PINGER_VERSION="1.0.0"
-DEFAULT_API_URL="https://api.usepinger.com/v1/ping"
+DEFAULT_API_URL="https://ping.usepinger.com/v1/ping"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 LAUNCHD_LABEL="com.usepinger.pinger"
 SYSTEMD_UNIT="pinger.service"
