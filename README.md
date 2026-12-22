@@ -1,4 +1,4 @@
-# Pinger Client Installer
+# Pinger client installer for macOS and Linux
 
 One-line installer and lightweight CLI/background service for [Pinger](https://usepinger.com).
 It pings `https://api.usepinger.com/v1/ping` so your Mac or Linux machine shows as **UP** on
