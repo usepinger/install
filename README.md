@@ -1,4 +1,4 @@
-# Pinger installer for macOS and Linux
+# Pinger client installer for macOS and Linux
 
 One-line installer and lightweight CLI/background service for [Pinger](https://usepinger.com).
 It pings `https://api.usepinger.com/v1/ping` so your Mac or Linux machine shows as **UP** on
@@ -43,6 +43,15 @@ Python or jq is needed.
 Re-running the installer upgrades the CLI and updates the Device ID. Use `--no-service` (or
 `PINGER_SKIP_SERVICE=1`) to install the CLI and config without a background service.
 
+## Uninstall
+
+```bash
+pinger uninstall
+```
+
+This removes the launchd agent or systemd unit, `~/.local/bin/pinger` and `~/.config/pinger/`.
+Add `--yes` to skip the confirmation. You can then delete the device on the dashboard.
+
 ## Commands
 
 | Command | What it does |
@@ -82,15 +91,6 @@ pinger set-id <Device ID>
 
 This clears the halt, restarts the background service and sends a test ping. You don't need to
 reinstall. If the Device ID didn't change, run `pinger set-id` with the same ID.
-
-## Uninstall
-
-```bash
-pinger uninstall
-```
-
-This removes the launchd agent or systemd unit, `~/.local/bin/pinger` and `~/.config/pinger/`.
-Add `--yes` to skip the confirmation. You can then delete the device on the dashboard.
 
 ## Files
 
