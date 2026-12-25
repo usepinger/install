@@ -281,8 +281,10 @@ t_install_macos() {
   assert_contains "ping goes to /v1/ping" "$req" "POST /v1/ping "
   assert_contains "installer reports accepted ping" "$OUT" "OK: ping accepted"
   assert_contains "installer reports success" "$OUT" "Pinger is installed and running."
-  assert_contains "installer prints PATH hint" "$OUT" "is not on your PATH"
-  assert_contains "PATH hint targets ~/.zshrc" "$OUT" ">> ~/.zshrc"
+  assert_contains "installer reports PATH update" "$OUT" "Added $H/.local/bin to your PATH in ~/.zshrc"
+  assert_contains "PATH line written to ~/.zshrc" "$(file_text "$H/.zshrc")" 'export PATH="$HOME/.local/bin:$PATH"'
+  assert_contains "installer says to open a new terminal" "$OUT" "Open a new terminal window"
+  assert_contains "installer says how to source the file" "$OUT" "source ~/.zshrc"
 }
 
 t_install_linux() {
@@ -700,6 +702,174 @@ t_uninstall() {
   assert_contains "service stopped" "$(stub_calls)" "systemctl --user stop pinger.service"
 }
 
+# path_line_count <file>: number of PATH lines for ~/.local/bin in a startup file.
+path_line_count() {
+  if [ -f "$1" ]; then grep -c '^export PATH="$HOME/.local/bin:$PATH"$' "$1"; else echo 0; fi
+}
+
+t_path_setup() {
+  begin "install.sh adds ~/.local/bin to PATH in the shell startup file"
+  local marker="# Added by the Pinger installer"
+  new_home Darwin
+  install_id "$ID1"
+  assert_eq "zsh: exactly one PATH line in ~/.zshrc" 1 "$(path_line_count "$H/.zshrc")"
+  assert_contains "zsh: block marked with a comment" "$(file_text "$H/.zshrc")" "$marker"
+  check "zsh: no other startup file created" test ! -e "$H/.zprofile" -a ! -e "$H/.bash_profile" -a ! -e "$H/.profile"
+  OUT=$(run zsh -c ". \"$H/.zshrc\"; command -v pinger" 2>/dev/null) &&
+    assert_eq "sourcing ~/.zshrc puts pinger on PATH" "$PINGER" "$OUT"
+
+  install_id "$ID1"
+  assert_eq "re-run exits 0" 0 "$RC"
+  assert_eq "re-run does not duplicate the PATH line" 1 "$(path_line_count "$H/.zshrc")"
+  assert_eq "re-run does not duplicate the marker" 1 "$(grep -c "$marker" "$H/.zshrc")"
+  assert_contains "re-run reports existing PATH setup" "$OUT" "~/.zshrc already adds $H/.local/bin to your PATH"
+
+  new_home Darwin
+  printf '# my settings\nexport PATH="$HOME/.local/bin:$PATH"' >"$H/.zshrc"
+  install_id "$ID1"
+  assert_eq "user's own PATH line is not duplicated" 1 "$(path_line_count "$H/.zshrc")"
+  assert_not_contains "no marker added next to the user's own line" "$(file_text "$H/.zshrc")" "$marker"
+
+  new_home Darwin
+  printf 'alias ll="ls -l"' >"$H/.zshrc"
+  install_id "$ID1"
+  assert_contains "existing content kept" "$(file_text "$H/.zshrc")" 'alias ll="ls -l"'
+  assert_eq "block starts on its own line after a file without a trailing newline" 1 "$(path_line_count "$H/.zshrc")"
+
+  new_home Darwin
+  OUT=$(run PATH="$H/.local/bin:$FAKEBIN:/usr/bin:/bin:/usr/sbin:/sbin" bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "already on PATH: installer exits 0" 0 "$RC"
+  check "already on PATH: ~/.zshrc not created" test ! -e "$H/.zshrc"
+  assert_not_contains "already on PATH: no PATH message" "$OUT" "to your PATH"
+
+  new_home Darwin
+  OUT=$(run PINGER_NO_MODIFY_PATH=1 bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  check "PINGER_NO_MODIFY_PATH=1: ~/.zshrc not created" test ! -e "$H/.zshrc"
+  assert_contains "PINGER_NO_MODIFY_PATH=1: prints the manual hint" "$OUT" ">> ~/.zshrc"
+  new_home Darwin
+  OUT=$(run bash "$REPO/install.sh" --device-id "$ID1" --no-modify-path 2>&1)
+  check "--no-modify-path: ~/.zshrc not created" test ! -e "$H/.zshrc"
+
+  new_home Darwin
+  OUT=$(run SHELL=/bin/bash bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  assert_eq "bash on macOS: PATH line in ~/.bash_profile" 1 "$(path_line_count "$H/.bash_profile")"
+  assert_contains "bash on macOS: reports ~/.bash_profile" "$OUT" "PATH in ~/.bash_profile"
+  check "bash on macOS: ~/.zshrc untouched" test ! -e "$H/.zshrc"
+
+  new_home Darwin
+  echo "# existing" >"$H/.profile"
+  OUT=$(run SHELL=/bin/bash bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  assert_eq "bash on macOS with only ~/.profile: PATH line in ~/.profile" 1 "$(path_line_count "$H/.profile")"
+  check "bash on macOS with only ~/.profile: no ~/.bash_profile created" test ! -e "$H/.bash_profile"
+
+  new_home Linux
+  OUT=$(run SHELL=/bin/bash bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  assert_eq "bash on Linux: PATH line in ~/.bashrc" 1 "$(path_line_count "$H/.bashrc")"
+
+  new_home Linux
+  OUT=$(run SHELL=/bin/sh bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  assert_eq "other shells: PATH line in ~/.profile" 1 "$(path_line_count "$H/.profile")"
+
+  new_home Darwin
+  OUT=$(run SHELL=/usr/local/bin/fish bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  assert_contains "fish: prints fish_add_path hint" "$OUT" "fish_add_path $H/.local/bin"
+  check "fish: no fish config written" test ! -e "$H/.config/fish"
+
+  new_home Darwin
+  echo "# read-only" >"$H/.zshrc"
+  chmod 444 "$H/.zshrc"
+  install_id "$ID1"
+  assert_eq "read-only ~/.zshrc: installer still exits 0" 0 "$RC"
+  assert_eq "read-only ~/.zshrc: file unchanged" "# read-only" "$(file_text "$H/.zshrc")"
+  assert_contains "read-only ~/.zshrc: warns" "$OUT" "Could not update ~/.zshrc"
+  assert_contains "read-only ~/.zshrc: falls back to the manual hint" "$OUT" "export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
+  chmod 644 "$H/.zshrc"
+
+  new_home Darwin
+  OUT=$(run ZDOTDIR="$H/missing/dir" bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "uncreatable startup file: installer still exits 0" 0 "$RC"
+  assert_contains "uncreatable startup file: warns" "$OUT" "Could not update ~/missing/dir/.zshrc"
+  assert_contains "uncreatable startup file: still reports success" "$OUT" "Pinger is installed and running."
+}
+
+t_install_uninstall() {
+  begin "install.sh --uninstall"
+  new_home Darwin
+  install_id "$ID1"
+  OUT=$(run PINGER_TTY=/nonexistent/tty bash "$REPO/install.sh" --uninstall 2>&1)
+  RC=$?
+  assert_eq "--uninstall without --yes and no terminal refuses" 1 "$RC"
+  check "CLI still present after refusal" test -x "$PINGER"
+  printf 'n\n' >"$H/tty"
+  OUT=$(run PINGER_TTY="$H/tty" bash "$REPO/install.sh" --uninstall 2>&1)
+  RC=$?
+  assert_eq "--uninstall answered 'n' aborts" 1 "$RC"
+  check "CLI still present after 'n'" test -x "$PINGER"
+  printf 'y\n' >"$H/tty"
+  clear_stub_log
+  OUT=$(run PINGER_TTY="$H/tty" bash "$REPO/install.sh" --uninstall 2>&1)
+  RC=$?
+  assert_eq "--uninstall answered 'y' exits 0" 0 "$RC"
+  assert_contains "delegates to the installed CLI" "$OUT" "Running $PINGER uninstall"
+  check "CLI removed" test ! -e "$PINGER"
+  check "config dir removed" test ! -e "$H/.config/pinger"
+  check "plist removed" test ! -e "$PLIST"
+  assert_contains "launchd job unloaded" "$(stub_calls)" "launchctl bootout"
+  assert_eq "PATH line left in ~/.zshrc" 1 "$(path_line_count "$H/.zshrc")"
+  assert_contains "mentions the PATH line was left" "$OUT" "left in place"
+  assert_eq "no ping during uninstall" 1 "$(mock_count)"
+
+  new_home Linux
+  install_id "$ID1"
+  clear_stub_log
+  OUT=$(run PINGER_CLI_URL="$MOCK_BASE/cli" /bin/bash -c "$(cat "$REPO/install.sh")" -- --uninstall --yes 2>&1)
+  RC=$?
+  assert_eq "bash -c \"\$(curl ...)\" -- --uninstall --yes exits 0 (Linux)" 0 "$RC"
+  check "Linux: CLI removed" test ! -e "$PINGER"
+  check "Linux: config dir removed" test ! -e "$H/.config/pinger"
+  check "Linux: unit removed" test ! -e "$UNIT"
+  assert_contains "Linux: unit disabled" "$(stub_calls)" "systemctl --user disable pinger.service"
+
+  new_home Darwin
+  install_id "$ID1"
+  rm -f "$PINGER"
+  clear_stub_log
+  OUT=$(run bash "$REPO/install.sh" --uninstall --yes 2>&1)
+  RC=$?
+  assert_eq "missing CLI with leftovers: exits 0" 0 "$RC"
+  assert_contains "missing CLI: lists leftovers" "$OUT" "$H/.config/pinger"
+  check "missing CLI: config dir removed" test ! -e "$H/.config/pinger"
+  check "missing CLI: plist removed" test ! -e "$PLIST"
+  assert_contains "missing CLI: launchd job unloaded" "$(stub_calls)" "launchctl bootout"
+  check "missing CLI: nothing re-installed" test ! -e "$PINGER"
+
+  new_home Darwin
+  install_id "$ID1"
+  rm -f "$PINGER"
+  mkdir -p "$H/dl"
+  cp "$REPO/install.sh" "$H/dl/install.sh"
+  OUT=$(run PINGER_CLI_URL="$MOCK_BASE/cli" bash "$H/dl/install.sh" --uninstall --yes 2>&1)
+  RC=$?
+  assert_eq "missing CLI outside a checkout: downloads it and exits 0" 0 "$RC"
+  check "missing CLI outside a checkout: config dir removed" test ! -e "$H/.config/pinger"
+
+  new_home Darwin
+  OUT=$(run PINGER_TTY=/nonexistent/tty bash "$REPO/install.sh" --uninstall 2>&1)
+  RC=$?
+  assert_eq "nothing installed: exits 0 without a Device ID or terminal" 0 "$RC"
+  assert_contains "nothing installed: says so" "$OUT" "Pinger is not installed"
+  assert_eq "nothing installed: no service manager calls" "" "$(stub_calls)"
+  assert_eq "nothing installed: no ping" 0 "$(mock_count)"
+
+  OUT=$(run bash "$REPO/install.sh" --yes 2>&1)
+  RC=$?
+  assert_eq "--yes without --uninstall is rejected" 1 "$RC"
+  OUT=$(run bash "$REPO/install.sh" --help 2>&1)
+  assert_contains "--help documents --uninstall" "$OUT" "--uninstall"
+}
+
 t_background_fallback() {
   begin "Linux without a systemd user session falls back to a background process"
   new_home Linux
@@ -741,6 +911,14 @@ t_real_env_untouched() {
   assert_eq "real LaunchAgent plist state unchanged" "$REAL_PLIST_BEFORE" "$(ls -l "$REAL_HOME/Library/LaunchAgents/com.usepinger.pinger.plist" 2>&1)"
   assert_eq "real ~/.config/pinger state unchanged" "$REAL_CONFIG_BEFORE" "$(ls -la "$REAL_HOME/.config/pinger" 2>&1)"
   assert_eq "real ~/.local/bin/pinger state unchanged" "$REAL_BIN_BEFORE" "$(ls -l "$REAL_HOME/.local/bin/pinger" 2>&1)"
+  assert_eq "real shell startup files unchanged" "$REAL_RC_BEFORE" "$(rc_snapshot)"
+}
+
+rc_snapshot() {
+  local f
+  for f in .zshrc .zprofile .bash_profile .bash_login .bashrc .profile; do
+    cksum "$REAL_HOME/$f" 2>&1
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -758,6 +936,7 @@ REAL_HOME="$HOME"
 REAL_PLIST_BEFORE=$(ls -l "$REAL_HOME/Library/LaunchAgents/com.usepinger.pinger.plist" 2>&1)
 REAL_CONFIG_BEFORE=$(ls -la "$REAL_HOME/.config/pinger" 2>&1)
 REAL_BIN_BEFORE=$(ls -l "$REAL_HOME/.local/bin/pinger" 2>&1)
+REAL_RC_BEFORE=$(rc_snapshot)
 
 write_stubs
 start_mock
@@ -780,6 +959,8 @@ t_status
 t_transient
 t_stop_start
 t_uninstall
+t_path_setup
+t_install_uninstall
 t_background_fallback
 t_skip_service_and_xdg
 t_real_env_untouched

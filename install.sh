@@ -2,7 +2,7 @@
 #
 # Pinger installer for macOS and Linux (https://usepinger.com).
 #
-# Last updated: 2026-12-22 14:13 CST
+# Last updated: 2026-12-24 18:46 CST
 #
 #   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)"
 #
@@ -10,14 +10,20 @@
 #   PINGER_DEVICE_ID=<Device ID> /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)"
 #   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)" -- --device-id <Device ID>
 #
-# Installs ~/.local/bin/pinger, saves the Device ID in ~/.config/pinger/, registers
-# a launchd agent (macOS) or systemd user service (Linux) and sends a test ping.
+# Uninstall (works even when pinger is not on your PATH; add --yes to skip the confirmation):
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)" -- --uninstall
+#
+# Installs ~/.local/bin/pinger, adds ~/.local/bin to your PATH in your shell startup
+# file if needed, saves the Device ID in ~/.config/pinger/, registers a launchd agent
+# (macOS) or systemd user service (Linux) and sends a test ping.
 # Re-running it upgrades the CLI and updates the Device ID.
 
 set -u
 
 CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/HEAD/bin/pinger"
 DASHBOARD_URL="https://usepinger.com/dashboard"
+NL='
+'
 
 if [ -t 1 ]; then
   BOLD=$(printf '\033[1m') BLUE=$(printf '\033[34m') RED=$(printf '\033[31m')
@@ -37,15 +43,29 @@ usage() {
   cat <<EOF
 Pinger installer for macOS and Linux
 
-Usage: install.sh [--device-id <Device ID>] [--no-service]
+Usage: install.sh [--device-id <Device ID>] [--no-service] [--no-modify-path]
+       install.sh --uninstall [--yes]
 
 Options:
   --device-id <id>   Device ID from $DASHBOARD_URL (or set PINGER_DEVICE_ID).
                      Without it, the installer asks for one.
   --no-service       Install the CLI and config but no background service
                      (same as PINGER_SKIP_SERVICE=1).
+  --no-modify-path   Do not add ~/.local/bin to your PATH in your shell startup
+                     file; print how to do it instead (same as PINGER_NO_MODIFY_PATH=1).
+  --uninstall        Remove the background service, the pinger CLI and its
+                     configuration (runs 'pinger uninstall'). No Device ID needed.
+  -y, --yes          With --uninstall: skip the confirmation.
   -h, --help         Show this help.
 EOF
+}
+
+# Prints a path under $HOME as ~/... so messages match what the user would type.
+tilde_path() {
+  case "$1" in
+    "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
 }
 
 normalize_device_id() {
@@ -100,23 +120,163 @@ fetch_cli() {
   bash -n "$dest" 2>/dev/null || abort "The pinger CLI downloaded from $url failed a syntax check."
 }
 
-path_hint() {
-  local bin_dir="$1" rc
-  case ":${PATH:-}:" in *":$bin_dir:"*) return 0 ;; esac
-  case "$(basename "${SHELL:-sh}")" in
-    zsh) rc="~/.zshrc" ;;
-    bash) if [ "$OS" = Darwin ]; then rc="~/.bash_profile"; else rc="~/.bashrc"; fi ;;
-    fish)
-      ohai "$bin_dir is not on your PATH. Add it with:"
-      echo "    fish_add_path $bin_dir"
-      return 0
-      ;;
-    *) rc="~/.profile" ;;
+PATH_MARKER="# Added by the Pinger installer (https://usepinger.com)"
+
+# The PATH value to write: $HOME/.local/bin stays relative to $HOME.
+path_expr() {
+  case "$1" in
+    "$HOME"/*) printf '$HOME/%s' "${1#"$HOME"/}" ;;
+    *) printf '%s' "$1" ;;
   esac
+}
+
+# Prints the startup file a new terminal of the user's shell reads, or "fish".
+shell_rc_file() {
+  local home="$HOME"
+  case "$(basename "${SHELL:-sh}")" in
+    zsh)
+      # Interactive zsh (every new Terminal window, login or not) reads .zshrc.
+      printf '%s/.zshrc' "${ZDOTDIR:-$home}"
+      ;;
+    bash)
+      if [ "$OS" = Darwin ]; then
+        # Terminal.app starts bash as a login shell, which reads only the first of
+        # these that exists. Creating ~/.bash_profile would hide an existing ~/.profile.
+        if [ -f "$home/.bash_profile" ]; then
+          printf '%s/.bash_profile' "$home"
+        elif [ -f "$home/.bash_login" ]; then
+          printf '%s/.bash_login' "$home"
+        elif [ -f "$home/.profile" ]; then
+          printf '%s/.profile' "$home"
+        else
+          printf '%s/.bash_profile' "$home"
+        fi
+      else
+        printf '%s/.bashrc' "$home"
+      fi
+      ;;
+    fish) printf 'fish' ;;
+    *) printf '%s/.profile' "$home" ;;
+  esac
+}
+
+# True if the file already sets up PATH for the directory (our block or the user's own line).
+rc_has_path() {
+  local rc="$1" dir="$2" rel
+  [ -f "$rc" ] || return 1
+  grep -qF "$PATH_MARKER" "$rc" 2>/dev/null && return 0
+  rel="${dir#"$HOME"/}"
+  grep 'PATH' "$rc" 2>/dev/null | grep -v '^[[:space:]]*#' |
+    grep -qF -e "$dir" -e "\$HOME/$rel" -e "\${HOME}/$rel" -e "~/$rel"
+}
+
+path_hint() {
+  local bin_dir="$1" rc="$2" expr
+  expr=$(path_expr "$bin_dir")
+  if [ "$rc" = fish ]; then
+    ohai "$bin_dir is not on your PATH. Add it with:"
+    echo "    fish_add_path $bin_dir"
+    return 0
+  fi
   ohai "$bin_dir is not on your PATH. Add it with:"
-  # shellcheck disable=SC2016
-  echo "    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> $rc"
-  echo "    export PATH=\"\$HOME/.local/bin:\$PATH\""
+  echo "    echo 'export PATH=\"$expr:\$PATH\"' >> $(tilde_path "$rc")"
+  echo "    export PATH=\"$expr:\$PATH\""
+}
+
+# Adds bin_dir to PATH in the user's shell startup file, once. Never fails the
+# install: if the file cannot be written, it prints the manual steps instead.
+setup_path() {
+  local bin_dir="$1" rc rc_show expr
+  case ":${PATH:-}:" in *":$bin_dir:"*) return 0 ;; esac
+  rc=$(shell_rc_file)
+  if [ "$rc" = fish ] || [ "${PINGER_NO_MODIFY_PATH:-}" = 1 ]; then
+    path_hint "$bin_dir" "$rc"
+    return 0
+  fi
+  rc_show=$(tilde_path "$rc")
+  expr=$(path_expr "$bin_dir")
+
+  if rc_has_path "$rc" "$bin_dir"; then
+    ohai "$rc_show already adds $bin_dir to your PATH"
+  else
+    # (No `! { ...; } >>file` here: bash ignores the `!` when the redirection fails.)
+    if { [ ! -e "$rc" ] || [ -w "$rc" ]; } && {
+      # Start on a new line if the file does not end with one.
+      [ -s "$rc" ] && [ -n "$(tail -c 1 "$rc" 2>/dev/null)" ] && echo
+      echo
+      echo "$PATH_MARKER"
+      echo "export PATH=\"$expr:\$PATH\""
+    } 2>/dev/null >>"$rc"; then
+      ohai "Added $bin_dir to your PATH in $rc_show"
+    else
+      warn "Could not update $rc_show to add $bin_dir to your PATH."
+      path_hint "$bin_dir" "$rc"
+      return 0
+    fi
+  fi
+  echo "Open a new terminal window to use the pinger command, or run this in the current one:"
+  echo "    source $rc_show"
+  echo "Until then, run it as $(tilde_path "$bin_dir")/pinger."
+}
+
+# Sets CLI_SRC to a copy of the pinger CLI: bin/pinger next to this script when run
+# from a checkout, otherwise a temporary download.
+obtain_cli() {
+  local script_src script_dir cli_url
+  CLI_SRC=""
+  script_src="${BASH_SOURCE[0]:-}"
+  if [ -z "${PINGER_CLI_URL:-}" ] && [ -n "$script_src" ] && [ -f "$script_src" ]; then
+    script_dir=$(cd "$(dirname "$script_src")" && pwd)
+    [ -f "$script_dir/bin/pinger" ] && CLI_SRC="$script_dir/bin/pinger"
+  fi
+  if [ -n "$CLI_SRC" ]; then
+    ohai "Using the pinger CLI from $CLI_SRC"
+    return 0
+  fi
+  command -v curl >/dev/null 2>&1 || abort "curl is required. Install curl and re-run the installer."
+  cli_url="${PINGER_CLI_URL:-$CLI_URL_DEFAULT}"
+  ohai "Downloading the pinger CLI from $cli_url"
+  TMP_CLI=$(mktemp "${TMPDIR:-/tmp}/pinger-cli.XXXXXX") || abort "Could not create a temporary file."
+  trap 'rm -f "$TMP_CLI"' EXIT
+  fetch_cli "$cli_url" "$TMP_CLI"
+  CLI_SRC="$TMP_CLI"
+}
+
+# install.sh --uninstall: runs the installed CLI's uninstall. If the CLI is gone but
+# its service or config is left over, runs the same uninstall from a fresh copy.
+run_uninstall() {
+  local yes="$1" bin_path="$2" config_dir="$3" xdg="$4" rc f leftovers=""
+  set --
+  [ -n "$yes" ] && set -- --yes
+
+  if [ -x "$bin_path" ]; then
+    ohai "Running $bin_path uninstall"
+    "$bin_path" uninstall "$@"
+    rc=$?
+  else
+    for f in "$config_dir" "$HOME/Library/LaunchAgents/com.usepinger.pinger.plist" \
+      "$xdg/systemd/user/pinger.service"; do
+      [ -e "$f" ] && leftovers="$leftovers    $f$NL"
+    done
+    if [ -z "$leftovers" ]; then
+      ohai "Pinger is not installed (no $bin_path, configuration or background service found). Nothing to remove."
+      return 0
+    fi
+    ohai "$bin_path is missing, but these Pinger files are still here:"
+    printf '%s' "$leftovers"
+    obtain_cli
+    /bin/bash "$CLI_SRC" uninstall "$@"
+    rc=$?
+  fi
+
+  if [ "$rc" -eq 0 ]; then
+    rc=$(shell_rc_file)
+    if [ "$rc" != fish ] && [ -f "$rc" ] && grep -qF "$PATH_MARKER" "$rc" 2>/dev/null; then
+      echo "The PATH line the installer added to $(tilde_path "$rc") was left in place; remove it if you no longer need it."
+    fi
+    return 0
+  fi
+  return "$rc"
 }
 
 linger_hint() {
@@ -135,7 +295,7 @@ linger_hint() {
 
 main() {
   local device_id_arg="" os_name xdg config_dir bin_dir bin_path existing="" tty
-  local script_src script_dir cli_src="" cli_url tmp_cli="" old_version="" new_version rc
+  local uninstall="" yes="" old_version="" new_version rc
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -150,6 +310,18 @@ main() {
         ;;
       --no-service)
         export PINGER_SKIP_SERVICE=1
+        shift
+        ;;
+      --no-modify-path)
+        export PINGER_NO_MODIFY_PATH=1
+        shift
+        ;;
+      --uninstall)
+        uninstall=1
+        shift
+        ;;
+      -y | --yes)
+        yes=1
         shift
         ;;
       -h | --help)
@@ -168,14 +340,23 @@ main() {
     *) abort "Pinger's installer supports macOS and Linux only (detected: ${OS:-unknown}). See https://usepinger.com for other platforms." ;;
   esac
   [ -n "${HOME:-}" ] || abort "\$HOME is not set."
-  command -v curl >/dev/null 2>&1 || abort "curl is required. Install curl and re-run the installer."
-  [ "$(id -u)" = 0 ] && warn "Running as root: Pinger will be installed for the root user only."
+  [ -n "$yes" ] && [ -z "$uninstall" ] && abort "--yes is only used with --uninstall (see --help)."
 
   xdg="${XDG_CONFIG_HOME:-}"
   case "$xdg" in /*) ;; *) xdg="$HOME/.config" ;; esac
   config_dir="${PINGER_CONFIG_DIR:-$xdg/pinger}"
   bin_dir="$HOME/.local/bin"
   bin_path="$bin_dir/pinger"
+
+  if [ -n "$uninstall" ]; then
+    [ -z "$device_id_arg" ] || abort "--device-id cannot be combined with --uninstall."
+    ohai "Uninstalling Pinger from $os_name"
+    run_uninstall "$yes" "$bin_path" "$config_dir" "$xdg"
+    exit $?
+  fi
+
+  command -v curl >/dev/null 2>&1 || abort "curl is required. Install curl and re-run the installer."
+  [ "$(id -u)" = 0 ] && warn "Running as root: Pinger will be installed for the root user only."
 
   ohai "Installing Pinger for $os_name"
 
@@ -200,25 +381,11 @@ main() {
     abort "No Device ID given and no terminal to ask for one. Re-run with PINGER_DEVICE_ID=<Device ID> or --device-id <Device ID>."
   fi
 
-  script_src="${BASH_SOURCE[0]:-}"
-  if [ -z "${PINGER_CLI_URL:-}" ] && [ -n "$script_src" ] && [ -f "$script_src" ]; then
-    script_dir=$(cd "$(dirname "$script_src")" && pwd)
-    [ -f "$script_dir/bin/pinger" ] && cli_src="$script_dir/bin/pinger"
-  fi
-  if [ -n "$cli_src" ]; then
-    ohai "Using the pinger CLI from $cli_src"
-  else
-    cli_url="${PINGER_CLI_URL:-$CLI_URL_DEFAULT}"
-    ohai "Downloading the pinger CLI from $cli_url"
-    tmp_cli=$(mktemp "${TMPDIR:-/tmp}/pinger-cli.XXXXXX") || abort "Could not create a temporary file."
-    trap 'rm -f "$tmp_cli"' EXIT
-    fetch_cli "$cli_url" "$tmp_cli"
-    cli_src="$tmp_cli"
-  fi
+  obtain_cli
 
   [ -x "$bin_path" ] && old_version=$("$bin_path" version 2>/dev/null | sed -n 's/^pinger //p')
   mkdir -p "$bin_dir" || abort "Could not create $bin_dir."
-  cp "$cli_src" "$bin_dir/.pinger.tmp.$$" &&
+  cp "$CLI_SRC" "$bin_dir/.pinger.tmp.$$" &&
     chmod 755 "$bin_dir/.pinger.tmp.$$" &&
     mv -f "$bin_dir/.pinger.tmp.$$" "$bin_path" ||
     {
@@ -255,7 +422,7 @@ main() {
       ;;
   esac
 
-  path_hint "$bin_dir"
+  setup_path "$bin_dir"
   linger_hint
   ohai "Next steps"
   echo "    pinger status              Check the Device ID, state and last ping"
@@ -266,7 +433,7 @@ main() {
   exit 0
 }
 
-# With `bash -c "$(curl ...)" --device-id <id>`, bash puts the first argument in $0.
+# With `bash -c "$(curl ...)" --device-id <id>` (or --uninstall), bash puts the first argument in $0.
 case "$0" in -*) set -- "$0" "$@" ;; esac
 
 main "$@"
