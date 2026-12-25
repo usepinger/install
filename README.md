@@ -7,16 +7,16 @@ the [dashboard](https://usepinger.com/dashboard), and you get a notification whe
 ## Install
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)"
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)"
 ```
 
-The installer asks for your **Device ID** (the 12-character ID shown on the dashboard, for
-example `ab23cd45ef67`). To pass it without a prompt:
+This installs version 0.0.3. The installer asks for your **Device ID** (the 12-character ID
+shown on the dashboard, for example `ab23cd45ef67`). To pass it without a prompt:
 
 ```bash
-PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)"
+PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)"
 # or
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)" -- --device-id ab23cd45ef67
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)" -- --device-id ab23cd45ef67
 ```
 
 Requirements: macOS or Linux, `bash` (macOS's built-in bash 3.2 is fine) and `curl`. No Node,
@@ -25,8 +25,10 @@ Python or jq is needed.
 ### What the installer does
 
 1. Checks that you are on macOS or Linux.
-2. Reads the Device ID from `--device-id`, `PINGER_DEVICE_ID`, or a prompt (it reads from your
-   terminal, so it works with `curl | bash` too). The ID is trimmed, lowercased and validated.
+2. Reads the Device ID from `--device-id` or `PINGER_DEVICE_ID`. Without either, it keeps the
+   Device ID already saved in `~/.config/pinger/config` (no prompt), or, if none is saved, asks
+   for one (it reads from your terminal, so it works with `curl | bash` too). The ID is
+   trimmed, lowercased and validated.
 3. Installs the `pinger` CLI to `~/.local/bin/pinger`. If `~/.local/bin` is not on your `PATH`,
    it adds `export PATH="$HOME/.local/bin:$PATH"` (marked with a `# Added by the Pinger
    installer` comment) to your shell startup file: `~/.zshrc` for zsh, `~/.bash_profile` for
@@ -40,15 +42,19 @@ Python or jq is needed.
 5. Sends one test ping right away and prints the result, so the device should flip to **UP**.
 6. Registers and starts a background service:
    - **macOS:** launchd agent `~/Library/LaunchAgents/com.usepinger.pinger.plist` (starts at
-     login, restarted only if it crashes).
+     login, restarted only if it crashes). launchd runs `~/.local/bin/pinger daemon` directly,
+     so System Settings > General > Login Items & Extensions lists it as `pinger`.
    - **Linux:** systemd user service `~/.config/systemd/user/pinger.service`, enabled with
      `systemctl --user`. To keep pinging while you are logged out (for example on a server),
      run `sudo loginctl enable-linger $USER`. Without a systemd user session, pinger runs as a
      background process and the installer prints a `crontab` `@reboot` line that starts it at
      boot.
 
-Re-running the installer upgrades the CLI and updates the Device ID. Use `--no-service` (or
-`PINGER_SKIP_SERVICE=1`) to install the CLI and config without a background service.
+Re-running the installer upgrades the CLI and keeps the saved Device ID without asking (it
+prints `Keeping existing Device ID <Device ID>`). To change the Device ID, run
+`pinger set-id <Device ID>`, or re-run the installer with `--device-id <Device ID>` (or
+`PINGER_DEVICE_ID`). Use `--no-service` (or `PINGER_SKIP_SERVICE=1`) to install the CLI and
+config without a background service.
 
 ## Uninstall
 
@@ -66,7 +72,7 @@ terminal that was open during the install), use the full path:
 or the one-line command, which works even if the CLI itself is gone:
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)" -- --uninstall
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)" -- --uninstall
 ```
 
 This removes the launchd agent or systemd unit, `~/.local/bin/pinger` and `~/.config/pinger/`.
@@ -137,7 +143,8 @@ bash tests/test.sh
 The tests run every scenario against a temporary `HOME`, a local mock API
 (`tests/mock_server.py`, needs `python3`) and stub `launchctl`/`systemctl`/`sleep` commands, so
 they never touch your real launchd/systemd session, config or the production API. They cover
-install, the automatic `PATH` setup, `install.sh --uninstall`, the server-driven interval, halting on 401/403, recovery with `set-id`, `status`, and
+install, reinstall (keeping the saved Device ID), the LaunchAgent and version pins, the
+automatic `PATH` setup, `install.sh --uninstall`, the server-driven interval, halting on 401/403, recovery with `set-id`, `status`, and
 retries on network/5xx/429 errors.
 
 Environment variables for testing: `PINGER_API_URL` (API endpoint), `PINGER_CLI_URL` (where

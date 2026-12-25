@@ -229,7 +229,7 @@ t_cli_basics() {
   begin "pinger version / help"
   new_home Darwin
   OUT=$(run "$REPO/bin/pinger" version)
-  assert_eq "version" "pinger 1.0.0" "$OUT"
+  assert_eq "version" "pinger 0.0.3" "$OUT"
   OUT=$(run "$REPO/bin/pinger" help)
   for c in "set-id <Device ID>" "ping" "status" "start" "stop" "uninstall" "version"; do
     assert_contains "help lists '$c'" "$OUT" "  $c"
@@ -261,6 +261,24 @@ t_install_macos() {
   plist=$(file_text "$PLIST")
   assert_contains "plist label" "$plist" "<string>com.usepinger.pinger</string>"
   assert_contains "plist runs '$PINGER daemon'" "$plist" "<string>$PINGER</string>"
+  local args
+  args=$(printf '%s\n' "$plist" | sed -n '/<key>ProgramArguments<\/key>/,/<\/array>/p' |
+    sed -n 's/^ *<string>\(.*\)<\/string> *$/\1/p')
+  assert_eq "ProgramArguments is exactly [pinger path, daemon]" "$PINGER${NL}daemon" "$args"
+  assert_eq "first ProgramArguments entry is the pinger CLI" "$PINGER" "$(printf '%s\n' "$args" | head -n 1)"
+  assert_not_contains "ProgramArguments does not start /bin/bash" "$args" "bash"
+  if [ -x /usr/bin/plutil ]; then
+    assert_eq "plutil reads ProgramArguments.0 as the pinger CLI" "$PINGER" \
+      "$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$PLIST" 2>/dev/null)"
+    assert_eq "plutil reads ProgramArguments.1 as daemon" "daemon" \
+      "$(/usr/bin/plutil -extract ProgramArguments.1 raw -o - "$PLIST" 2>/dev/null)"
+  fi
+  assert_eq "installed CLI is mode 755" "-rwxr-xr-x" "$(ls -l "$PINGER" | cut -c1-10)"
+  assert_eq "installed CLI shebang is #!/usr/bin/env bash" "#!/usr/bin/env bash" "$(head -n 1 "$PINGER")"
+  # launchd's default PATH is /usr/bin:/bin; the CLI must run directly (no bash in front).
+  local direct
+  direct=$(env -i HOME="$H" PATH=/usr/bin:/bin "$PINGER" version 2>&1)
+  assert_eq "CLI runs directly under launchd's PATH=/usr/bin:/bin" "pinger 0.0.3" "$direct"
   assert_contains "plist RunAtLoad" "$plist" "<key>RunAtLoad</key>"
   assert_contains "plist KeepAlive only on failure" "$plist" "<key>SuccessfulExit</key>"
   assert_contains "plist passes API override" "$plist" "<string>$MOCK_URL</string>"
@@ -275,7 +293,7 @@ t_install_macos() {
   assert_contains "ping has X-Device-Id header" "$req" "x-device-id=$ID1"
   assert_contains "ping body has deviceId" "$req" "\"deviceId\":\"$ID1\""
   assert_contains "ping body has source macos" "$req" '"source":"macos"'
-  assert_contains "ping body has appVersion" "$req" '"appVersion":"1.0.0"'
+  assert_contains "ping body has appVersion" "$req" '"appVersion":"0.0.3"'
   assert_contains "ping body has osVersion" "$req" '"osVersion":"'
   assert_contains "ping body has ISO timestamp" "$req" '"timestamp":"20'
   assert_contains "ping goes to /v1/ping" "$req" "POST /v1/ping "
@@ -377,7 +395,7 @@ t_install_download() {
 }
 
 t_reinstall() {
-  begin "re-running install.sh upgrades and updates the Device ID"
+  begin "re-running install.sh upgrades, keeps or replaces the Device ID"
   new_home Darwin
   install_id "$ID1"
   state_put state halted
@@ -398,7 +416,83 @@ t_reinstall() {
   OUT=$(run PINGER_TTY=/nonexistent/tty bash "$REPO/install.sh" 2>&1)
   RC=$?
   assert_eq "non-interactive re-install without an ID keeps the existing one" 0 "$RC"
-  assert_contains "existing Device ID reused" "$OUT" "Keeping the existing Device ID $ID2"
+  assert_contains "existing Device ID reused" "$OUT" "Keeping existing Device ID $ID2"
+
+  # A terminal is available, but a valid Device ID is saved: keep it, do not prompt.
+  printf '%s\n' "$ID3" >"$H/tty"
+  mock_reset
+  OUT=$(run PINGER_TTY="$H/tty" bash "$REPO/install.sh" 2>&1)
+  RC=$?
+  assert_eq "re-install with a terminal exits 0" 0 "$RC"
+  assert_contains "says it keeps the existing Device ID" "$OUT" "Keeping existing Device ID $ID2"
+  assert_contains "explains how to change it" "$OUT" "pinger set-id <Device ID>"
+  assert_not_contains "does not prompt for a Device ID" "$OUT" "Enter your Device ID"
+  assert_not_contains "does not show the Device ID prompt" "$OUT" "Device ID ["
+  assert_contains "saved Device ID unchanged" "$(file_text "$CONFIG")" "device_id=$ID2"
+  assert_not_contains "terminal answer ignored" "$(file_text "$CONFIG")" "$ID3"
+  assert_contains "test ping uses the kept Device ID" "$(mock_last)" "x-device-id=$ID2"
+
+  # Explicit PINGER_DEVICE_ID / --device-id still override the saved one.
+  OUT=$(run PINGER_TTY="$H/tty" PINGER_DEVICE_ID="$ID3" bash "$REPO/install.sh" 2>&1)
+  RC=$?
+  assert_eq "PINGER_DEVICE_ID re-install exits 0" 0 "$RC"
+  assert_not_contains "PINGER_DEVICE_ID does not keep the old ID" "$OUT" "Keeping existing Device ID"
+  assert_contains "PINGER_DEVICE_ID replaces the saved Device ID" "$(file_text "$CONFIG")" "device_id=$ID3"
+  OUT=$(run PINGER_TTY="$H/tty" bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "--device-id re-install exits 0" 0 "$RC"
+  assert_contains "--device-id replaces the saved Device ID" "$(file_text "$CONFIG")" "device_id=$ID1"
+  OUT=$(run PINGER_TTY="$H/tty" bash "$REPO/install.sh" --device-id bogus 2>&1)
+  RC=$?
+  assert_eq "invalid --device-id still rejected on re-install" 1 "$RC"
+  assert_contains "saved Device ID kept after rejected --device-id" "$(file_text "$CONFIG")" "device_id=$ID1"
+
+  # An invalid saved Device ID does not count: the installer prompts.
+  echo "device_id=not-a-valid-id" >"$CONFIG"
+  printf '%s\n' "$ID2" >"$H/tty"
+  OUT=$(run PINGER_TTY="$H/tty" bash "$REPO/install.sh" 2>&1)
+  RC=$?
+  assert_eq "re-install with an invalid saved ID exits 0" 0 "$RC"
+  assert_contains "prompts when the saved Device ID is invalid" "$OUT" "Enter your Device ID"
+  assert_not_contains "invalid saved ID is not kept" "$OUT" "Keeping existing Device ID"
+  assert_contains "prompted Device ID saved" "$(file_text "$CONFIG")" "device_id=$ID2"
+}
+
+t_versioning() {
+  begin "version 0.0.3 and pinned install URLs"
+  assert_eq "bin/pinger PINGER_VERSION is 0.0.3" 'PINGER_VERSION="0.0.3"' \
+    "$(grep '^PINGER_VERSION=' "$REPO/bin/pinger")"
+  assert_eq "install.sh INSTALLER_VERSION is 0.0.3" 'INSTALLER_VERSION="0.0.3"' \
+    "$(grep '^INSTALLER_VERSION=' "$REPO/install.sh")"
+  assert_eq "CLI_URL_DEFAULT pinned to v0.0.3" \
+    'CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.0.3/bin/pinger"' \
+    "$(grep '^CLI_URL_DEFAULT=' "$REPO/install.sh")"
+  local hits
+  hits=$(grep -n 'usepinger/install/HEAD' "$REPO/install.sh" "$REPO/README.md" "$REPO/bin/pinger")
+  assert_eq "no HEAD install URLs left" "" "$hits"
+  hits=$(grep -c 'raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh' "$REPO/README.md")
+  check "README uses the v0.0.3 install URL" test "$hits" -ge 4
+  assert_contains "README uninstall one-liner uses v0.0.3" "$(file_text "$REPO/README.md")" \
+    'install/v0.0.3/install.sh)" -- --uninstall'
+  assert_contains "install.sh header uninstall one-liner uses v0.0.3" "$(head -n 20 "$REPO/install.sh")" \
+    'install/v0.0.3/install.sh)" -- --uninstall'
+  assert_contains "install.sh has a Last updated stamp" "$(head -n 6 "$REPO/install.sh")" "# Last updated: 20"
+  new_home Darwin
+  OUT=$(run bash "$REPO/install.sh" --help 2>&1)
+  assert_contains "installer help shows version" "$OUT" "version 0.0.3"
+  assert_contains "installer help mentions pinger set-id" "$OUT" "pinger set-id <Device ID>"
+
+  # Without PINGER_CLI_URL and outside a checkout, the installer downloads from the pin.
+  mkdir -p "$H/dl" "$H/fakecurl"
+  cp "$REPO/install.sh" "$H/dl/install.sh"
+  printf '#!/bin/sh\necho "curl $*" >>"%s/.stub/curl.log"\nexit 22\n' "$H" >"$H/fakecurl/curl"
+  chmod +x "$H/fakecurl/curl"
+  OUT=$(env -i HOME="$H" PATH="$H/fakecurl:$FAKEBIN:/usr/bin:/bin" TMPDIR="$TMP_ROOT" SHELL=/bin/zsh \
+    PINGER_OS=Darwin bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "installer aborts when the pinned download fails" 1 "$RC"
+  assert_contains "installer downloads the CLI from the v0.0.3 tag" "$(file_text "$H/.stub/curl.log")" \
+    "https://raw.githubusercontent.com/usepinger/install/v0.0.3/bin/pinger"
 }
 
 t_interval() {
@@ -950,6 +1044,7 @@ t_install_linux
 t_install_id_sources
 t_install_download
 t_reinstall
+t_versioning
 t_interval
 t_halt_401_ping
 t_halt_403_daemon

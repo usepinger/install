@@ -2,25 +2,29 @@
 #
 # Pinger installer for macOS and Linux (https://usepinger.com).
 #
-# Last updated: 2026-12-24 18:46 CST
+# Last updated: 2026-12-25 10:06 CST
 #
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)"
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)"
 #
 # Non-interactive:
-#   PINGER_DEVICE_ID=<Device ID> /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)"
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)" -- --device-id <Device ID>
+#   PINGER_DEVICE_ID=<Device ID> /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)"
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)" -- --device-id <Device ID>
 #
 # Uninstall (works even when pinger is not on your PATH; add --yes to skip the confirmation):
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)" -- --uninstall
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)" -- --uninstall
 #
 # Installs ~/.local/bin/pinger, adds ~/.local/bin to your PATH in your shell startup
 # file if needed, saves the Device ID in ~/.config/pinger/, registers a launchd agent
 # (macOS) or systemd user service (Linux) and sends a test ping.
-# Re-running it upgrades the CLI and updates the Device ID.
+# Re-running it upgrades the CLI and keeps the saved Device ID without asking; pass
+# --device-id <Device ID> (or PINGER_DEVICE_ID) to replace it, or run
+# `pinger set-id <Device ID>` later.
 
 set -u
 
-CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/HEAD/bin/pinger"
+INSTALLER_VERSION="0.0.3"
+# Pinned to the release tag matching INSTALLER_VERSION, so the CLI version matches the installer.
+CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.0.3/bin/pinger"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 NL='
 '
@@ -41,14 +45,17 @@ abort() {
 
 usage() {
   cat <<EOF
-Pinger installer for macOS and Linux
+Pinger installer for macOS and Linux (version $INSTALLER_VERSION)
 
 Usage: install.sh [--device-id <Device ID>] [--no-service] [--no-modify-path]
        install.sh --uninstall [--yes]
 
 Options:
   --device-id <id>   Device ID from $DASHBOARD_URL (or set PINGER_DEVICE_ID).
-                     Without it, the installer asks for one.
+                     Without it, the installer keeps the Device ID already saved
+                     in ~/.config/pinger/config, or asks for one if none is saved.
+                     To change a saved Device ID, pass --device-id or run
+                     'pinger set-id <Device ID>'.
   --no-service       Install the CLI and config but no background service
                      (same as PINGER_SKIP_SERVICE=1).
   --no-modify-path   Do not add ~/.local/bin to your PATH in your shell startup
@@ -84,23 +91,18 @@ tty_available() {
 }
 
 prompt_device_id() {
-  local tty="$1" existing="$2" line id tries=0
+  local tty="$1" line id tries=0
   exec 3<"$tty" || abort "Cannot read from $tty."
   ohai "Enter your Device ID"
   echo "Find it on $DASHBOARD_URL (12 characters, for example ab23cd45ef67)."
   while :; do
-    if [ -n "$existing" ]; then
-      printf 'Device ID [%s]: ' "$existing"
-    else
-      printf 'Device ID: '
-    fi
+    printf 'Device ID: '
     if ! IFS= read -r line <&3; then
       echo
       exec 3<&-
       abort "No Device ID entered."
     fi
     id=$(normalize_device_id "$line")
-    [ -z "$id" ] && id="$existing"
     if valid_device_id "$id"; then
       break
     fi
@@ -372,11 +374,13 @@ main() {
   elif [ -n "${PINGER_DEVICE_ID:-}" ]; then
     DEVICE_ID=$(normalize_device_id "$PINGER_DEVICE_ID")
     valid_device_id "$DEVICE_ID" || abort "Invalid PINGER_DEVICE_ID '$PINGER_DEVICE_ID'. $DEVICE_ID_HINT Copy it from $DASHBOARD_URL."
-  elif tty_available "$tty"; then
-    prompt_device_id "$tty" "$existing"
   elif [ -n "$existing" ]; then
+    # Reinstall/upgrade: keep the saved Device ID without prompting, even with a terminal.
     DEVICE_ID="$existing"
-    ohai "Keeping the existing Device ID $DEVICE_ID"
+    ohai "Keeping existing Device ID $DEVICE_ID"
+    echo "To change it, run 'pinger set-id <Device ID>' or re-run the installer with --device-id <Device ID>."
+  elif tty_available "$tty"; then
+    prompt_device_id "$tty"
   else
     abort "No Device ID given and no terminal to ask for one. Re-run with PINGER_DEVICE_ID=<Device ID> or --device-id <Device ID>."
   fi
