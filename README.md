@@ -27,8 +27,15 @@ Python or jq is needed.
 1. Checks that you are on macOS or Linux.
 2. Reads the Device ID from `--device-id`, `PINGER_DEVICE_ID`, or a prompt (it reads from your
    terminal, so it works with `curl | bash` too). The ID is trimmed, lowercased and validated.
-3. Installs the `pinger` CLI to `~/.local/bin/pinger` and prints a hint if `~/.local/bin` is not
-   on your `PATH`.
+3. Installs the `pinger` CLI to `~/.local/bin/pinger`. If `~/.local/bin` is not on your `PATH`,
+   it adds `export PATH="$HOME/.local/bin:$PATH"` (marked with a `# Added by the Pinger
+   installer` comment) to your shell startup file: `~/.zshrc` for zsh, `~/.bash_profile` for
+   bash on macOS (or `~/.bash_login`/`~/.profile` if that is what your bash already reads),
+   `~/.bashrc` for bash on Linux, and `~/.profile` for other shells. It never adds the line
+   twice and skips files that already put `~/.local/bin` on your `PATH`. Open a new terminal
+   (or `source` the file it names) to use `pinger` in the current shell. For fish, or if the
+   file cannot be written, it prints the command to run instead. Use `--no-modify-path` (or
+   `PINGER_NO_MODIFY_PATH=1`) to leave your shell startup files alone.
 4. Saves the Device ID to `~/.config/pinger/config` and clears any previous halted state.
 5. Sends one test ping right away and prints the result, so the device should flip to **UP**.
 6. Registers and starts a background service:
@@ -49,8 +56,24 @@ Re-running the installer upgrades the CLI and updates the Device ID. Use `--no-s
 pinger uninstall
 ```
 
+If `pinger` is not on your `PATH` yet (for example, `zsh: command not found: pinger` in a
+terminal that was open during the install), use the full path:
+
+```bash
+~/.local/bin/pinger uninstall
+```
+
+or the one-line command, which works even if the CLI itself is gone:
+
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/HEAD/install.sh)" -- --uninstall
+```
+
 This removes the launchd agent or systemd unit, `~/.local/bin/pinger` and `~/.config/pinger/`.
-Add `--yes` to skip the confirmation. You can then delete the device on the dashboard.
+No Device ID is needed. Add `--yes` to skip the confirmation (for example
+`pinger uninstall --yes` or `... -- --uninstall --yes`). The `PATH` line the installer added to
+your shell startup file is left in place; delete it yourself if you like. You can then delete
+the device on the dashboard.
 
 ## Commands
 
@@ -114,8 +137,9 @@ bash tests/test.sh
 The tests run every scenario against a temporary `HOME`, a local mock API
 (`tests/mock_server.py`, needs `python3`) and stub `launchctl`/`systemctl`/`sleep` commands, so
 they never touch your real launchd/systemd session, config or the production API. They cover
-install, the server-driven interval, halting on 401/403, recovery with `set-id`, `status`, and
+install, the automatic `PATH` setup, `install.sh --uninstall`, the server-driven interval, halting on 401/403, recovery with `set-id`, `status`, and
 retries on network/5xx/429 errors.
 
 Environment variables for testing: `PINGER_API_URL` (API endpoint), `PINGER_CLI_URL` (where
-`install.sh` downloads the CLI), `PINGER_SKIP_SERVICE=1` (no background service).
+`install.sh` downloads the CLI), `PINGER_SKIP_SERVICE=1` (no background service),
+`PINGER_NO_MODIFY_PATH=1` (no shell startup file changes).
