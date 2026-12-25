@@ -10,7 +10,7 @@
 # Everything below is wrapped in functions and started from the last line, so
 # the file can be replaced or removed while a copy of it is running.
 
-PINGER_VERSION="1.0.0"
+PINGER_VERSION="0.0.3"
 DEFAULT_API_URL="https://ping.usepinger.com/v1/ping"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 LAUNCHD_LABEL="com.usepinger.pinger"
@@ -390,6 +390,8 @@ write_plist() {
     api_xml="    <key>PINGER_API_URL</key>$NL    <string>$(xml_escape "$API_URL")</string>$NL"
   fi
   tmp="$PLIST_PATH.tmp.$$"
+  # launchd runs $SELF directly (its "#!/usr/bin/env bash" shebang finds /bin/bash on
+  # launchd's default PATH), so macOS lists the background item as "pinger", not "bash".
   cat >"$tmp" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -399,7 +401,6 @@ write_plist() {
   <string>$LAUNCHD_LABEL</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$(xml_escape "$BASH_BIN")</string>
     <string>$(xml_escape "$SELF")</string>
     <string>daemon</string>
   </array>
