@@ -156,6 +156,7 @@ start_mock() {
   }
   MOCK_BASE="http://127.0.0.1:$(cat "$MOCK_DIR/port")"
   MOCK_URL="$MOCK_BASE/v1/ping"
+  MOCK_LATEST_URL="$MOCK_BASE/cli/latest.json"
 }
 
 mock_set() { echo "$*" >"$MOCK_DIR/response"; }
@@ -163,6 +164,8 @@ mock_count() { if [ -f "$MOCK_DIR/requests.log" ]; then wc -l <"$MOCK_DIR/reques
 mock_last() { tail -n 1 "$MOCK_DIR/requests.log" 2>/dev/null; }
 mock_reset() {
   : >"$MOCK_DIR/requests.log"
+  : >"$MOCK_DIR/latest_requests.log"
+  rm -f "$MOCK_DIR/latest"
   mock_set 200 300
 }
 
@@ -184,7 +187,7 @@ new_home() {
 # run [VAR=value ...] command [args]: isolated environment for the code under test.
 run() {
   env -i HOME="$H" PATH="$FAKEBIN:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$TMP_ROOT" \
-    SHELL=/bin/zsh PINGER_OS="$TEST_OS" PINGER_API_URL="$MOCK_URL" \
+    SHELL=/bin/zsh PINGER_OS="$TEST_OS" PINGER_API_URL="$MOCK_URL" PINGER_LATEST_URL="$MOCK_LATEST_URL" \
     STUB_LOG="$STUB_LOG" STUB_STATE="$H/.stub" PINGER_TERMINAL_NOTIFIER="$FAKEBIN/no-terminal-notifier" "$@"
 }
 
@@ -214,6 +217,7 @@ t_safety() {
   assert_eq "launchctl, systemctl, sleep, osascript and notify-send resolve to stubs" \
     "$FAKEBIN/launchctl${NL}$FAKEBIN/systemctl${NL}$FAKEBIN/sleep${NL}$FAKEBIN/osascript${NL}$FAKEBIN/notify-send" "$resolved"
   assert_contains "mock API is on 127.0.0.1" "$MOCK_URL" "http://127.0.0.1:"
+  assert_contains "mock latest.json is on 127.0.0.1" "$MOCK_LATEST_URL" "http://127.0.0.1:"
   assert_contains "temp HOME is under the test root" "$H" "$TMP_ROOT/"
 }
 
@@ -242,7 +246,7 @@ t_cli_basics() {
   begin "pinger version / help"
   new_home Darwin
   OUT=$(run "$REPO/bin/pinger" version)
-  assert_eq "version" "pinger 0.1.0" "$OUT"
+  assert_eq "version" "pinger 0.2.0" "$OUT"
   OUT=$(run "$REPO/bin/pinger" help)
   for c in "set-id <Device ID>" "ping" "status" "start" "stop" "uninstall" "version"; do
     assert_contains "help lists '$c'" "$OUT" "  $c"
@@ -291,7 +295,7 @@ t_install_macos() {
   # launchd's default PATH is /usr/bin:/bin; the CLI must run directly (no bash in front).
   local direct
   direct=$(env -i HOME="$H" PATH=/usr/bin:/bin "$PINGER" version 2>&1)
-  assert_eq "CLI runs directly under launchd's PATH=/usr/bin:/bin" "pinger 0.1.0" "$direct"
+  assert_eq "CLI runs directly under launchd's PATH=/usr/bin:/bin" "pinger 0.2.0" "$direct"
   assert_contains "plist RunAtLoad" "$plist" "<key>RunAtLoad</key>"
   assert_contains "plist KeepAlive only on failure" "$plist" "<key>SuccessfulExit</key>"
   assert_contains "plist passes API override" "$plist" "<string>$MOCK_URL</string>"
@@ -306,7 +310,7 @@ t_install_macos() {
   assert_contains "ping has X-Device-Id header" "$req" "x-device-id=$ID1"
   assert_contains "ping body has deviceId" "$req" "\"deviceId\":\"$ID1\""
   assert_contains "ping body has source macos" "$req" '"source":"macos"'
-  assert_contains "ping body has appVersion" "$req" '"appVersion":"0.1.0"'
+  assert_contains "ping body has appVersion" "$req" '"appVersion":"0.2.0"'
   assert_contains "ping body has osVersion" "$req" '"osVersion":"'
   assert_contains "ping body has ISO timestamp" "$req" '"timestamp":"20'
   assert_contains "ping goes to /v1/ping" "$req" "POST /v1/ping "
@@ -472,27 +476,27 @@ t_reinstall() {
 }
 
 t_versioning() {
-  begin "version 0.1.0 and pinned install URLs"
-  assert_eq "bin/pinger PINGER_VERSION is 0.1.0" 'PINGER_VERSION="0.1.0"' \
+  begin "version 0.2.0 and pinned install URLs"
+  assert_eq "bin/pinger PINGER_VERSION is 0.2.0" 'PINGER_VERSION="0.2.0"' \
     "$(grep '^PINGER_VERSION=' "$REPO/bin/pinger")"
-  assert_eq "install.sh INSTALLER_VERSION is 0.1.0" 'INSTALLER_VERSION="0.1.0"' \
+  assert_eq "install.sh INSTALLER_VERSION is 0.2.0" 'INSTALLER_VERSION="0.2.0"' \
     "$(grep '^INSTALLER_VERSION=' "$REPO/install.sh")"
-  assert_eq "CLI_URL_DEFAULT pinned to v0.1.0" \
-    'CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.1.0/bin/pinger"' \
+  assert_eq "CLI_URL_DEFAULT pinned to v0.2.0" \
+    'CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.2.0/bin/pinger"' \
     "$(grep '^CLI_URL_DEFAULT=' "$REPO/install.sh")"
   local hits
   hits=$(grep -n 'usepinger/install/HEAD' "$REPO/install.sh" "$REPO/README.md" "$REPO/bin/pinger")
   assert_eq "no HEAD install URLs left" "" "$hits"
-  hits=$(grep -c 'raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh' "$REPO/README.md")
-  check "README uses the v0.1.0 install URL" test "$hits" -ge 4
-  assert_contains "README uninstall one-liner uses v0.1.0" "$(file_text "$REPO/README.md")" \
-    'install/v0.1.0/install.sh)" -- --uninstall'
-  assert_contains "install.sh header uninstall one-liner uses v0.1.0" "$(head -n 20 "$REPO/install.sh")" \
-    'install/v0.1.0/install.sh)" -- --uninstall'
+  hits=$(grep -c 'raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh' "$REPO/README.md")
+  check "README uses the v0.2.0 install URL" test "$hits" -ge 4
+  assert_contains "README uninstall one-liner uses v0.2.0" "$(file_text "$REPO/README.md")" \
+    'install/v0.2.0/install.sh)" -- --uninstall'
+  assert_contains "install.sh header uninstall one-liner uses v0.2.0" "$(head -n 20 "$REPO/install.sh")" \
+    'install/v0.2.0/install.sh)" -- --uninstall'
   assert_contains "install.sh has a Last updated stamp" "$(head -n 6 "$REPO/install.sh")" "# Last updated: 20"
   new_home Darwin
   OUT=$(run bash "$REPO/install.sh" --help 2>&1)
-  assert_contains "installer help shows version" "$OUT" "version 0.1.0"
+  assert_contains "installer help shows version" "$OUT" "version 0.2.0"
   assert_contains "installer help mentions pinger set-id" "$OUT" "pinger set-id <Device ID>"
 
   # Without PINGER_CLI_URL and outside a checkout, the installer downloads from the pin.
@@ -504,8 +508,8 @@ t_versioning() {
     PINGER_OS=Darwin bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
   RC=$?
   assert_eq "installer aborts when the pinned download fails" 1 "$RC"
-  assert_contains "installer downloads the CLI from the v0.1.0 tag" "$(file_text "$H/.stub/curl.log")" \
-    "https://raw.githubusercontent.com/usepinger/install/v0.1.0/bin/pinger"
+  assert_contains "installer downloads the CLI from the v0.2.0 tag" "$(file_text "$H/.stub/curl.log")" \
+    "https://raw.githubusercontent.com/usepinger/install/v0.2.0/bin/pinger"
 }
 
 t_interval() {
@@ -1304,6 +1308,296 @@ t_orphan_linux() {
   assert_contains "no notifier available: logged as not shown" "$(pinger_log)" "not shown (no notifier available)"
 }
 
+# ---------------------------------------------------------------------------
+# New-version ("update available") notification
+# ---------------------------------------------------------------------------
+
+# latest_set <http status|redirect> <body>: what the mock serves at /cli/latest.json.
+latest_set() { printf '%s\n%s' "$1" "$2" >"$MOCK_DIR/latest"; }
+latest_count() { if [ -f "$MOCK_DIR/latest_requests.log" ]; then wc -l <"$MOCK_DIR/latest_requests.log" | tr -d ' '; else echo 0; fi; }
+update_notify_count() {
+  if [ -f "$H/.stub/notify.log" ]; then grep -c 'A new version of the Pinger client' "$H/.stub/notify.log"; else echo 0; fi
+}
+# utick <epoch> [VAR=value ...]: one daemon loop (a ping, then the update check) at a mocked time.
+utick() {
+  local t="$1"
+  shift
+  run PINGER_NOW_EPOCH="$t" PINGER_DAEMON_MAX_LOOPS=1 "$@" "$PINGER" daemon >/dev/null 2>&1
+  RC=$?
+}
+update_state_reset() {
+  { grep -v '^update_' "$STATE" 2>/dev/null; true; } >"$STATE.new" && mv "$STATE.new" "$STATE"
+  rm -f "$H/.stub/notify.log"
+}
+LATEST_JSON_INSTALL='"install":"/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v9.9.9/install.sh)\""'
+
+t_update_semver() {
+  begin "update check: semver comparison"
+  local lib="$TMP_ROOT/semver_lib.sh" a b want got
+  sed -n -e '/^valid_semver() {/,/^}/p' -e '/^semver_gt() {/,/^}/p' "$REPO/bin/pinger" >"$lib"
+  # shellcheck disable=SC1090
+  . "$lib"
+  for a in 0.2.0 1.2.3 10.20.30 0.0.0 007.08.09 999999999.0.1; do
+    if valid_semver "$a"; then ok "valid version: $a"; else bad "valid version: $a"; fi
+  done
+  for a in "" v1.2.3 1.2 1.2.3.4 1.2.3-beta 1.2.x " 1.2.3" "1.2.3 " 1..3 1234567890.0.0 "1.2.3
+4.5.6"; do
+    if valid_semver "$a"; then bad "invalid version rejected: '$a'"; else ok "invalid version rejected: '$a'"; fi
+  done
+  while read -r a b want; do
+    if semver_gt "$a" "$b"; then got=newer; else got=no; fi
+    assert_eq "$a > $b" "$want" "$got"
+  done <<'EOF'
+0.10.0 0.9.0 newer
+0.9.0 0.10.0 no
+0.2.0 0.2.0 no
+0.2.1 0.2.0 newer
+0.3.0 0.2.9 newer
+1.0.0 0.99.99 newer
+0.1.9 0.2.0 no
+0.2.0 0.10.0 no
+08.09.10 8.9.9 newer
+008.009.010 8.9.10 no
+2.0.0 10.0.0 no
+EOF
+  if semver_gt bogus 0.1.0; then bad "invalid version is never newer"; else ok "invalid version is never newer"; fi
+}
+
+t_update_notify() {
+  begin "update check: newer version notifies once per version, about once a day"
+  new_home Darwin
+  latest_set 200 "{\"version\":\"0.3.0\",$LATEST_JSON_INSTALL}"
+  install_id "$ID1"
+  assert_eq "installer test ping does not check for updates" 0 "$(latest_count)"
+  OUT=$(run PINGER_NOW_EPOCH=$T0 "$PINGER" ping 2>&1)
+  OUT=$(run PINGER_NOW_EPOCH=$T0 "$PINGER" status 2>&1)
+  assert_eq "pinger ping/status do not check for updates" 0 "$(latest_count)"
+  local pings next n
+  pings=$(mock_count)
+  utick $T0
+  assert_eq "daemon exits cleanly" 0 "$RC"
+  assert_eq "ping still sent" $((pings + 1)) "$(mock_count)"
+  assert_eq "latest.json fetched once" 1 "$(latest_count)"
+  assert_eq "newer version: one notification" 1 "$(update_notify_count)"
+  n=$(notify_log)
+  assert_contains "notification title is Pinger" "$n" "[Pinger]"
+  assert_contains "notification body names the version" "$n" \
+    "[A new version of the Pinger client (0.3.0) is available. Rerun the install command from usepinger.com to update.]"
+  assert_eq "notified version saved" 0.3.0 "$(state_of update_notified_version)"
+  assert_eq "check time saved" $T0 "$(state_of update_last_check_epoch)"
+  next=$(state_of update_next_check_epoch)
+  check "next check is 20 to 28 hours later" test "$next" -ge $((T0 + 72000)) -a "$next" -le $((T0 + 100800))
+  assert_contains "notification logged" "$(pinger_log)" \
+    "update check: version 0.3.0 is available (running 0.2.0); desktop notification sent (osascript)"
+  assert_eq "check fetches /cli/latest.json" "GET /cli/latest.json" "$(file_text "$MOCK_DIR/latest_requests.log")"
+
+  utick $((T0 + 3600))
+  assert_eq "1 hour later: no new check" 1 "$(latest_count)"
+  utick $((T0 + 72000 - 1))
+  assert_eq "just under 20 hours later: no new check" 1 "$(latest_count)"
+  assert_eq "pings continue meanwhile" $((pings + 3)) "$(mock_count)"
+  utick $((T0 + 100800))
+  assert_eq "28 hours later: checked again" 2 "$(latest_count)"
+  assert_eq "same newer version: not notified again" 1 "$(update_notify_count)"
+  assert_contains "already-notified version logged" "$(pinger_log)" "version 0.3.0 is available (already notified)"
+
+  # Many restarts and days later, still the same version: still one notification.
+  for n in 2 3 4 5; do
+    utick $((T0 + n * 100800))
+  done
+  assert_eq "restarts over several days: checked each day" 6 "$(latest_count)"
+  assert_eq "restarts over several days: still one notification" 1 "$(update_notify_count)"
+
+  # An even newer version notifies once; 0.10.0 sorts above 0.9.0 and 0.3.0.
+  latest_set 200 '{"version":"0.10.0"}'
+  utick $((T0 + 6 * 100800))
+  assert_eq "newer version 0.10.0: notified" 2 "$(update_notify_count)"
+  assert_contains "0.10.0 named in the notification" "$(notify_log | tail -n 1)" "(0.10.0)"
+  assert_eq "notified version is 0.10.0" 0.10.0 "$(state_of update_notified_version)"
+  utick $((T0 + 7 * 100800))
+  assert_eq "0.10.0 again: not notified again" 2 "$(update_notify_count)"
+  latest_set 200 '{"version":"0.9.0"}'
+  utick $((T0 + 8 * 100800))
+  assert_eq "0.9.0 after 0.10.0: ignored" 2 "$(update_notify_count)"
+  assert_eq "notified version stays 0.10.0" 0.10.0 "$(state_of update_notified_version)"
+
+  # set-id keeps the update state; the next newer version still notifies once.
+  OUT=$(run PINGER_NOW_EPOCH=$((T0 + 8 * 100800 + 60)) "$PINGER" set-id "$ID2" 2>&1)
+  assert_eq "set-id keeps the notified version" 0.10.0 "$(state_of update_notified_version)"
+  assert_eq "set-id keeps the check time" $((T0 + 8 * 100800)) "$(state_of update_last_check_epoch)"
+  latest_set redirect '{"version":"1.0.0"}'
+  utick $((T0 + 9 * 100800))
+  assert_eq "redirected latest.json is followed" 3 "$(update_notify_count)"
+  assert_contains "1.0.0 named in the notification" "$(notify_log | tail -n 1)" "(1.0.0)"
+
+  # Clock moved backwards: check right away instead of never.
+  latest_set 200 '{"version":"1.0.0"}'
+  n=$(latest_count)
+  utick $((T0 + 100))
+  assert_eq "clock moved backwards: checked again" $((n + 1)) "$(latest_count)"
+  assert_eq "clock moved backwards: schedule restarts from now" $((T0 + 100)) "$(state_of update_last_check_epoch)"
+  assert_eq "clock moved backwards: no repeat notification" 3 "$(update_notify_count)"
+
+  # Damaged next-check value: falls back to about 24 hours after the last check.
+  state_put update_last_check_epoch $T0
+  state_put update_next_check_epoch garbage
+  n=$(latest_count)
+  utick $((T0 + 86400 - 1))
+  assert_eq "damaged next-check: no check before 24 hours" "$n" "$(latest_count)"
+  utick $((T0 + 86400))
+  assert_eq "damaged next-check: checks at 24 hours" $((n + 1)) "$(latest_count)"
+
+  OUT=$(run "$PINGER" uninstall --yes 2>&1)
+  check "uninstall removes the state file with the update keys" test ! -e "$STATE"
+}
+
+t_update_ignored() {
+  begin "update check: older/equal versions and failures are ignored silently"
+  local body pings
+  new_home Darwin
+  install_id "$ID1"
+  for body in '{"version":"0.2.0"}' '{"version":"0.1.9"}' '{"version":"0.0.1"}'; do
+    update_state_reset
+    latest_set 200 "$body"
+    pings=$(mock_count)
+    utick $T0
+    assert_eq "$body: daemon exits 0" 0 "$RC"
+    assert_eq "$body: ping sent" $((pings + 1)) "$(mock_count)"
+    assert_eq "$body: no notification" 0 "$(update_notify_count)"
+    assert_eq "$body: no notified version" "" "$(state_of update_notified_version)"
+    assert_eq "$body: check time saved" $T0 "$(state_of update_last_check_epoch)"
+  done
+  assert_contains "up to date is logged" "$(pinger_log)" "latest version is 0.2.0; pinger 0.2.0 is up to date"
+
+  local spec code
+  for spec in "200|not json at all" "200|{\"install\":\"x\"}" "200|{\"version\":\"v0.3.0\"}" \
+    "200|{\"version\":\"0.3\"}" "200|{\"version\":\"0.3.0-beta\"}" "200|{\"version\":\"\"}" "200|" \
+    "200|{\"version\":0.3}" "404|{\"version\":\"0.3.0\"}" "500|{\"version\":\"0.3.0\"}" \
+    "301|{\"version\":\"0.3.0\"}" "missing|"; do
+    code="${spec%%|*}"
+    body="${spec#*|}"
+    update_state_reset
+    if [ "$code" = missing ]; then rm -f "$MOCK_DIR/latest"; else latest_set "$code" "$body"; fi
+    pings=$(mock_count)
+    utick $T0
+    assert_eq "$spec: daemon exits 0" 0 "$RC"
+    assert_eq "$spec: ping sent" $((pings + 1)) "$(mock_count)"
+    assert_eq "$spec: still pinging" active "$(state_of state)"
+    assert_eq "$spec: no notification" 0 "$(update_notify_count)"
+    assert_eq "$spec: no notified version" "" "$(state_of update_notified_version)"
+    assert_eq "$spec: check time saved even though it failed" $T0 "$(state_of update_last_check_epoch)"
+  done
+  assert_contains "failure logged quietly" "$(pinger_log)" "update check: could not get the latest version"
+  assert_contains "404 logged" "$(pinger_log)" "(HTTP 404)"
+
+  # A failed check is not retried before the next day.
+  latest_set 500 x
+  update_state_reset
+  utick $T0
+  local n
+  n=$(latest_count)
+  latest_set 200 '{"version":"0.3.0"}'
+  utick $((T0 + 3600))
+  utick $((T0 + 7200))
+  assert_eq "failed check: not retried within hours" "$n" "$(latest_count)"
+  utick $((T0 + 100800))
+  assert_eq "failed check: retried the next day" $((n + 1)) "$(latest_count)"
+  assert_eq "next day's newer version notifies" 1 "$(update_notify_count)"
+
+  # Network failure (nothing listening) and a missing curl are silent too.
+  update_state_reset
+  pings=$(mock_count)
+  utick $T0 PINGER_LATEST_URL=http://127.0.0.1:1/cli/latest.json
+  assert_eq "network failure: daemon exits 0" 0 "$RC"
+  assert_eq "network failure: ping sent" $((pings + 1)) "$(mock_count)"
+  assert_eq "network failure: no notification" 0 "$(update_notify_count)"
+  assert_eq "network failure: check time saved" $T0 "$(state_of update_last_check_epoch)"
+  assert_contains "network failure logged" "$(pinger_log)" "could not connect to server"
+
+  # Failing notifier: the version is recorded, so it is never retried.
+  update_state_reset
+  latest_set 200 '{"version":"0.4.0"}'
+  : >"$H/.stub/notify-fail"
+  utick $T0
+  assert_eq "failing notifier: daemon exits 0" 0 "$RC"
+  assert_eq "failing notifier: attempted once" 1 "$(update_notify_count)"
+  assert_eq "failing notifier: version recorded" 0.4.0 "$(state_of update_notified_version)"
+  assert_contains "failing notifier: logged" "$(pinger_log)" "version 0.4.0 is available (running 0.2.0); desktop notification not shown"
+  utick $((T0 + 100800))
+  assert_eq "failing notifier: not attempted again" 1 "$(update_notify_count)"
+  rm -f "$H/.stub/notify-fail"
+}
+
+t_update_skipped() {
+  begin "update check: skipped while halted, stopped or without a Device ID"
+  new_home Darwin
+  install_id "$ID1"
+  latest_set 200 '{"version":"0.3.0"}'
+  mock_set 401
+  state_put last_ping_epoch 0
+  tick $T0
+  assert_eq "401: halted" halted "$(state_of state)"
+  assert_eq "401: removed-device notification shown" 1 "$(notify_count)"
+  tick $((T0 + 3600))
+  tick $((T0 + 3600 + 86400))
+  tick $((T0 + 3600 + 5 * 86400))
+  assert_eq "halted: never fetches latest.json" 0 "$(latest_count)"
+  assert_eq "halted: no update notification" 0 "$(update_notify_count)"
+  assert_eq "halted: no update check time" "" "$(state_of update_last_check_epoch)"
+  assert_eq "halted: removed-device schedule unaffected" 4 "$(state_of orphan_notify_count)"
+
+  # Recovery: once pinging again, the update check runs.
+  mock_set 200 300
+  OUT=$(run PINGER_NOW_EPOCH=$((T0 + 6 * 86400)) "$PINGER" set-id "$ID1" 2>&1)
+  utick $((T0 + 6 * 86400 + 600))
+  assert_eq "after set-id: update check runs" 1 "$(latest_count)"
+  assert_eq "after set-id: update notification shown" 1 "$(update_notify_count)"
+
+  new_home Darwin
+  install_id "$ID1"
+  latest_set 200 '{"version":"0.3.0"}'
+  OUT=$(run "$PINGER" stop 2>&1)
+  utick $T0
+  assert_eq "stopped: daemon exits 0" 0 "$RC"
+  assert_eq "stopped: never fetches latest.json" 0 "$(latest_count)"
+  assert_eq "stopped: no notification" 0 "$(notify_count)"
+
+  new_home Darwin
+  latest_set 200 '{"version":"0.3.0"}'
+  mkdir -p "$(dirname "$CONFIG")"
+  echo "device_id=bad" >"$CONFIG"
+  utick $T0
+  assert_eq "no valid Device ID: never fetches latest.json" 0 "$(latest_count)"
+}
+
+t_update_linux() {
+  begin "update check: Linux notify-send"
+  new_home Linux
+  install_id "$ID1"
+  latest_set 200 '{"version":"0.3.0"}'
+  utick $T0 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent
+  assert_contains "Linux uses notify-send" "$(notify_log)" \
+    "notify-send [--app-name=Pinger] [Pinger] [A new version of the Pinger client (0.3.0) is available."
+  new_home Linux
+  install_id "$ID1"
+  latest_set 200 '{"version":"0.3.0"}'
+  utick $T0
+  assert_eq "no desktop session: daemon exits 0" 0 "$RC"
+  assert_eq "no desktop session: nothing shown" 0 "$(notify_count)"
+  assert_eq "no desktop session: version recorded" 0.3.0 "$(state_of update_notified_version)"
+  assert_contains "no desktop session: logged" "$(pinger_log)" "desktop notification not shown (no desktop session"
+}
+
+t_update_source() {
+  begin "update check: version source"
+  assert_eq "default latest.json URL" 'DEFAULT_LATEST_URL="https://usepinger.com/cli/latest.json"' \
+    "$(grep '^DEFAULT_LATEST_URL=' "$REPO/bin/pinger")"
+  local curl_line
+  curl_line=$(grep -n -- '--connect-timeout 5 --max-time 10' "$REPO/bin/pinger")
+  check "update check uses a short curl timeout" test -n "$curl_line"
+  assert_contains "update check follows at most 3 redirects" "$curl_line" "--max-redirs 3"
+}
+
 t_real_env_untouched() {
   begin "real environment untouched"
   assert_eq "real LaunchAgent plist state unchanged" "$REAL_PLIST_BEFORE" "$(ls -l "$REAL_HOME/Library/LaunchAgents/com.usepinger.pinger.plist" 2>&1)"
@@ -1375,6 +1669,12 @@ t_orphan_schedule
 t_orphan_manual
 t_orphan_classification
 t_orphan_linux
+t_update_semver
+t_update_notify
+t_update_ignored
+t_update_skipped
+t_update_linux
+t_update_source
 t_real_env_untouched
 
 echo

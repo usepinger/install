@@ -7,12 +7,15 @@
 # pings halt until the user runs `pinger set-id <Device ID>`. While halted, the
 # daemon stays up without pinging and shows a desktop notification on a schedule
 # (first rejection, +1 hour, then daily) saying the device was removed.
+# About once a day, while pinging normally, it also checks
+# https://usepinger.com/cli/latest.json and shows one desktop notification per
+# newer Pinger client release (notify only; it never updates itself).
 #
 # Pure bash + curl. Works with macOS bash 3.2 / BSD tools and Linux GNU tools.
 # Everything below is wrapped in functions and started from the last line, so
 # the file can be replaced or removed while a copy of it is running.
 
-PINGER_VERSION="0.1.0"
+PINGER_VERSION="0.2.0"
 DEFAULT_API_URL="https://ping.usepinger.com/v1/ping"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 LAUNCHD_LABEL="com.usepinger.pinger"
@@ -26,6 +29,11 @@ ORPHAN_REMINDER_SECONDS=3600
 ORPHAN_DAILY_SECONDS=86400
 # Longest sleep in halted mode. Keeps reminders on time after the computer wakes from sleep.
 HALTED_CHECK_MAX=900
+DEFAULT_LATEST_URL="https://usepinger.com/cli/latest.json"
+# Update checks run every UPDATE_CHECK_MIN_SECONDS plus a random jitter of up to
+# UPDATE_CHECK_JITTER_SECONDS (20 to 28 hours, about once a day).
+UPDATE_CHECK_MIN_SECONDS=72000
+UPDATE_CHECK_JITTER_SECONDS=28800
 NL='
 '
 
@@ -71,6 +79,8 @@ init() {
   PLIST_PATH="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
   UNIT_PATH="$xdg/systemd/user/$SYSTEMD_UNIT"
   API_URL="${PINGER_API_URL:-$DEFAULT_API_URL}"
+  # PINGER_LATEST_URL overrides the release check URL (tests only).
+  LATEST_URL="${PINGER_LATEST_URL:-$DEFAULT_LATEST_URL}"
   SERVICE_MODE=""
   SLEEP_PID=""
 
@@ -499,6 +509,103 @@ notify_desktop() {
   return 1
 }
 
+# ---------------------------------------------------------------------------
+# New-version ("update available") desktop notification
+# ---------------------------------------------------------------------------
+# State keys in the state file:
+#   update_last_check_epoch  last check (recorded before fetching, even if it fails)
+#   update_next_check_epoch  when the next check is due (20 to 28 hours later)
+#   update_notified_version  newest version a notification was shown (or tried) for
+# Runs only from the daemon while pinging normally. Any failure is silent.
+
+# valid_semver <v>: MAJOR.MINOR.PATCH, digits only, each part at most 9 digits.
+valid_semver() {
+  [[ "$1" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]]
+}
+
+# semver_gt <a> <b>: true when a is newer than b (both must be valid).
+semver_gt() {
+  local a1 a2 a3 b1 b2 b3
+  valid_semver "$1" && valid_semver "$2" || return 1
+  IFS=. read -r a1 a2 a3 <<EOF
+$1
+EOF
+  IFS=. read -r b1 b2 b3 <<EOF
+$2
+EOF
+  a1=$((10#$a1)) a2=$((10#$a2)) a3=$((10#$a3))
+  b1=$((10#$b1)) b2=$((10#$b2)) b3=$((10#$b3))
+  [ "$a1" -ne "$b1" ] && { [ "$a1" -gt "$b1" ]; return; }
+  [ "$a2" -ne "$b2" ] && { [ "$a2" -gt "$b2" ]; return; }
+  [ "$a3" -gt "$b3" ]
+}
+
+update_check_due() {
+  local now="$1" last next
+  last=$(state_get update_last_check_epoch)
+  next=$(state_get update_next_check_epoch)
+  is_uint "$last" || return 0
+  # Clock moved backwards (or damaged state): check now and restart the schedule.
+  [ "$last" -gt "$now" ] && return 0
+  if ! is_uint "$next" || [ "$next" -lt $((last + UPDATE_CHECK_MIN_SECONDS)) ] ||
+    [ "$next" -gt $((last + UPDATE_CHECK_MIN_SECONDS + UPDATE_CHECK_JITTER_SECONDS)) ]; then
+    next=$((last + UPDATE_CHECK_MIN_SECONDS + UPDATE_CHECK_JITTER_SECONDS / 2))
+  fi
+  [ "$now" -ge "$next" ]
+}
+
+# Prints the latest released version, or fails (silently) on any problem.
+fetch_latest_version() {
+  local resp rc http body v
+  command -v curl >/dev/null 2>&1 || return 1
+  resp=$(curl -s -L --max-redirs 3 --connect-timeout 5 --max-time 10 --max-filesize 65536 \
+    -A "pinger-cli/$PINGER_VERSION ($SOURCE)" \
+    -H "Accept: application/json" \
+    -w "${NL}%{http_code}" \
+    "$LATEST_URL" 2>/dev/null)
+  rc=$?
+  [ "$rc" -eq 0 ] || { say "curl: $(curl_error_text "$rc")"; return 1; }
+  http="${resp##*$NL}"
+  body="${resp%$NL*}"
+  [ "$http" = 200 ] || { say "HTTP $http"; return 1; }
+  v=$(json_string "$body" version)
+  valid_semver "$v" || { say "no valid version in the response"; return 1; }
+  say "$v"
+}
+
+# Checks for a newer Pinger client at most about once a day and shows one desktop
+# notification per newer version. Never fails and never changes the ping state.
+update_tick() {
+  local now latest notified body
+  now=$(now_epoch)
+  update_check_due "$now" || return 0
+  # Record the check first, so failures never cause frequent retries.
+  state_set update_last_check_epoch "$now" \
+    update_next_check_epoch $((now + UPDATE_CHECK_MIN_SECONDS + RANDOM % (UPDATE_CHECK_JITTER_SECONDS + 1)))
+  if ! latest=$(fetch_latest_version); then
+    log "update check: could not get the latest version from $LATEST_URL (${latest:-unknown error}); trying again in about a day"
+    return 0
+  fi
+  if ! semver_gt "$latest" "$PINGER_VERSION"; then
+    log "update check: latest version is $latest; pinger $PINGER_VERSION is up to date"
+    return 0
+  fi
+  notified=$(state_get update_notified_version)
+  if valid_semver "$notified" && ! semver_gt "$latest" "$notified"; then
+    log "update check: version $latest is available (already notified)"
+    return 0
+  fi
+  # Record before notifying, so a failing notifier never causes a repeat.
+  state_set update_notified_version "$latest"
+  body="A new version of the Pinger client ($latest) is available. Rerun the install command from usepinger.com to update."
+  if notify_desktop "$NOTIFY_TITLE" "$body"; then
+    log "update check: version $latest is available (running $PINGER_VERSION); desktop notification sent ($NOTIFY_RESULT)"
+  else
+    log "update check: version $latest is available (running $PINGER_VERSION); desktop notification not shown ($NOTIFY_RESULT)"
+  fi
+  return 0
+}
+
 print_halted_notice() {
   say "Pinging is HALTED: the server rejected Device ID $(get_device_id) with HTTP $(state_get halted_http_status) ($(state_get halted_reason)) at $(state_get halted_at)."
   say "No pings are sent until you set a valid Device ID. Copy it from $DASHBOARD_URL and run:"
@@ -870,7 +977,13 @@ cmd_daemon() {
         rotate_log
         ping_once
         # After a rejection, switch to halted mode right away (no ping interval wait).
-        if [ $? -eq 2 ]; then wait=0; else wait=$(current_interval); fi
+        if [ $? -eq 2 ]; then
+          wait=0
+        else
+          wait=$(current_interval)
+          # In a subshell, so nothing in the update check can stop the daemon.
+          (update_tick) >/dev/null 2>&1 || true
+        fi
         ;;
     esac
     n=$((n + 1))
@@ -1092,6 +1205,8 @@ The ping interval is set by the server. If the server rejects the Device ID
 (HTTP 401 or 403), pinging halts until you run: pinger set-id <Device ID>
 While halted, a desktop notification says the device was removed from your
 dashboard (right away, 1 hour later, then daily). 'pinger stop' turns it off.
+About once a day the background service checks for a newer Pinger client and
+shows one desktop notification per new version (it never updates itself).
 Find your Device ID at $DASHBOARD_URL
 EOF
 }

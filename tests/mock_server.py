@@ -8,6 +8,10 @@ Usage: mock_server.py <state_dir> <cli_file>
   ("POST <path> x-device-id=<header> body=<raw body>") and answers according to
   <state_dir>/response: "200 <pingIntervalSeconds>", "401", "403", "429" or "500".
 - GET /cli: serves <cli_file> (stands in for raw.githubusercontent.com).
+- GET /cli/latest.json: appends "GET <path>" to <state_dir>/latest_requests.log and
+  answers with <state_dir>/latest: first line is the HTTP status code (or
+  "redirect" for a 302 to /cli/latest-target.json), the rest is the body. Without
+  that file it answers 404 (the website file is not deployed yet).
 """
 
 import datetime
@@ -40,7 +44,33 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_latest(self):
+        with open(os.path.join(STATE_DIR, "latest_requests.log"), "a") as f:
+            f.write("GET %s\n" % self.path)
+        try:
+            with open(os.path.join(STATE_DIR, "latest")) as f:
+                first, _, body = f.read().partition("\n")
+        except FileNotFoundError:
+            first, body = "404", "Not found"
+        first = first.strip()
+        if first == "redirect" and self.path == "/cli/latest.json":
+            self.send_response(302)
+            self.send_header("Location", "/cli/latest-target.json")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        code = 200 if first == "redirect" else int(first)
+        data = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
+        if self.path in ("/cli/latest.json", "/cli/latest-target.json"):
+            self.send_latest()
+            return
         if self.path != "/cli":
             self.send_json(404, {"ok": False, "error": "Not found"})
             return
