@@ -7,16 +7,16 @@ the [dashboard](https://usepinger.com/dashboard), and you get a notification whe
 ## Install
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)"
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)"
 ```
 
-This installs version 0.1.0. The installer asks for your **Device ID** (the 12-character ID
+This installs version 0.2.0. The installer asks for your **Device ID** (the 12-character ID
 shown on the dashboard, for example `ab23cd45ef67`). To pass it without a prompt:
 
 ```bash
-PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)"
+PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)"
 # or
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)" -- --device-id ab23cd45ef67
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)" -- --device-id ab23cd45ef67
 ```
 
 Requirements: macOS or Linux, `bash` (macOS's built-in bash 3.2 is fine) and `curl`. No Node,
@@ -72,7 +72,7 @@ terminal that was open during the install), use the full path:
 or the one-line command, which works even if the CLI itself is gone:
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)" -- --uninstall
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)" -- --uninstall
 ```
 
 This removes the launchd agent or systemd unit, `~/.local/bin/pinger` and `~/.config/pinger/`.
@@ -149,13 +149,41 @@ server rejects its Device ID and the Pinger client shows a desktop notification:
   A failed notification never affects the Pinger client. Each notification (or attempt) is
   logged in `~/.config/pinger/pinger.log`.
 
+### Notification when a new version is available
+
+About once a day, while it is pinging normally, the Pinger client's background service checks
+`https://usepinger.com/cli/latest.json` for the latest released version. If it is newer than
+the installed version, it shows one desktop notification for that version:
+
+> **Pinger**: A new version of the Pinger client (X.Y.Z) is available. Rerun the install
+> command from usepinger.com to update.
+
+- **Notify only:** the Pinger client never updates itself. To update, rerun the
+  [install command](#install); it keeps your saved Device ID.
+- **Once per version:** each newer version is shown once, even across restarts and reboots.
+  A still newer release gets its own notification. Older or equal versions are ignored, and
+  versions are compared numerically (`0.10.0` is newer than `0.9.0`).
+- **Schedule:** at most one check every 20 to 28 hours (randomized, about once a day), with a
+  short timeout. The time of the last check and the last notified version are kept in
+  `~/.config/pinger/state` (`update_last_check_epoch`, `update_next_check_epoch`,
+  `update_notified_version`).
+- **Never in the way:** a failed check (no network, timeout, HTTP error, missing file or a
+  response without a valid version) is silent, waits for the next day's check and never
+  affects pinging or the removed-device notification.
+- **Not while halted or stopped:** there are no update checks while pinging is halted (the
+  removed-device notification already tells you to reinstall), after `pinger stop`, or
+  without a valid Device ID. `pinger ping`, `pinger status` and `pinger set-id` don't check.
+- **Where it shows:** the same way as the removed-device notification above (`osascript` or
+  `terminal-notifier` on macOS, `notify-send` on Linux). Each check and notification (or
+  attempt) is logged in `~/.config/pinger/pinger.log`.
+
 ## Files
 
 | Path | Contents |
 | --- | --- |
 | `~/.local/bin/pinger` | The CLI. |
 | `~/.config/pinger/config` | `device_id=<Device ID>` (plain text). |
-| `~/.config/pinger/state` | Running/stopped/halted state, halt reason, last ping result, the server-driven ping interval and the removed-device notification schedule. |
+| `~/.config/pinger/state` | Running/stopped/halted state, halt reason, last ping result, the server-driven ping interval, the removed-device notification schedule and the new-version check. |
 | `~/.config/pinger/pinger.log` | Service log (kept small automatically). |
 | `~/Library/LaunchAgents/com.usepinger.pinger.plist` | launchd agent (macOS). |
 | `~/.config/systemd/user/pinger.service` | systemd user service (Linux). |
@@ -173,9 +201,12 @@ The tests run every scenario against a temporary `HOME`, a local mock API
 they never touch your real launchd/systemd session, config or the production API. They cover
 install, reinstall (keeping the saved Device ID), the LaunchAgent and version pins, the
 automatic `PATH` setup, `install.sh --uninstall`, the server-driven interval, halting on 401/403, recovery with `set-id`, `status`,
-retries on network/5xx/429 errors, and the removed-device notification schedule (with a mocked
-clock and stub `osascript`/`notify-send`, so no real notification is shown).
+retries on network/5xx/429 errors, the removed-device notification schedule and the
+new-version notification (with a mocked clock, a mock `latest.json` and stub
+`osascript`/`notify-send`, so no real notification is shown and the real website is never
+contacted).
 
 Environment variables for testing: `PINGER_API_URL` (API endpoint), `PINGER_CLI_URL` (where
-`install.sh` downloads the CLI), `PINGER_SKIP_SERVICE=1` (no background service),
+`install.sh` downloads the CLI), `PINGER_LATEST_URL` (where the Pinger client checks for a new
+version), `PINGER_SKIP_SERVICE=1` (no background service),
 `PINGER_NO_MODIFY_PATH=1` (no shell startup file changes).
