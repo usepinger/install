@@ -6,6 +6,8 @@
 # (env -i), a local mock API (tests/mock_server.py) and stub launchctl,
 # systemctl, loginctl and sleep commands that only log their arguments, so
 # nothing touches the real launchd/systemd session, the real HOME or the real API.
+# osascript and notify-send are stubbed too (logged to $H/.stub/notify.log), so no
+# real desktop notification is ever shown; PINGER_NOW_EPOCH mocks the clock.
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 TMP_ROOT=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/pinger-tests.XXXXXX")" && pwd -P)
@@ -125,6 +127,17 @@ EOF
 echo "sleep $*" >>"${STUB_LOG:-/dev/null}"
 exit 0
 EOF
+  # Notifier stubs: log one line per call; fail when $STUB_STATE/notify-fail exists.
+  for n in osascript notify-send terminal-notifier-stub; do
+    cat >"$FAKEBIN/$n" <<EOF
+#!/bin/sh
+printf '%s' "$n" >>"\${STUB_STATE:?}/notify.log"
+for a in "\$@"; do printf ' [%s]' "\$a" >>"\$STUB_STATE/notify.log"; done
+echo >>"\$STUB_STATE/notify.log"
+[ -f "\$STUB_STATE/notify-fail" ] && exit 1
+exit 0
+EOF
+  done
   chmod +x "$FAKEBIN"/*
 }
 
@@ -172,7 +185,7 @@ new_home() {
 run() {
   env -i HOME="$H" PATH="$FAKEBIN:/usr/bin:/bin:/usr/sbin:/sbin" TMPDIR="$TMP_ROOT" \
     SHELL=/bin/zsh PINGER_OS="$TEST_OS" PINGER_API_URL="$MOCK_URL" \
-    STUB_LOG="$STUB_LOG" STUB_STATE="$H/.stub" "$@"
+    STUB_LOG="$STUB_LOG" STUB_STATE="$H/.stub" PINGER_TERMINAL_NOTIFIER="$FAKEBIN/no-terminal-notifier" "$@"
 }
 
 install_id() {
@@ -197,9 +210,9 @@ t_safety() {
   begin "safety: stubs shadow real service managers, mock is local"
   local resolved
   new_home Darwin
-  resolved=$(run sh -c 'command -v launchctl; command -v systemctl; command -v sleep')
-  assert_eq "launchctl, systemctl and sleep resolve to stubs" \
-    "$FAKEBIN/launchctl${NL}$FAKEBIN/systemctl${NL}$FAKEBIN/sleep" "$resolved"
+  resolved=$(run sh -c 'command -v launchctl; command -v systemctl; command -v sleep; command -v osascript; command -v notify-send')
+  assert_eq "launchctl, systemctl, sleep, osascript and notify-send resolve to stubs" \
+    "$FAKEBIN/launchctl${NL}$FAKEBIN/systemctl${NL}$FAKEBIN/sleep${NL}$FAKEBIN/osascript${NL}$FAKEBIN/notify-send" "$resolved"
   assert_contains "mock API is on 127.0.0.1" "$MOCK_URL" "http://127.0.0.1:"
   assert_contains "temp HOME is under the test root" "$H" "$TMP_ROOT/"
 }
@@ -229,7 +242,7 @@ t_cli_basics() {
   begin "pinger version / help"
   new_home Darwin
   OUT=$(run "$REPO/bin/pinger" version)
-  assert_eq "version" "pinger 0.0.3" "$OUT"
+  assert_eq "version" "pinger 0.1.0" "$OUT"
   OUT=$(run "$REPO/bin/pinger" help)
   for c in "set-id <Device ID>" "ping" "status" "start" "stop" "uninstall" "version"; do
     assert_contains "help lists '$c'" "$OUT" "  $c"
@@ -278,7 +291,7 @@ t_install_macos() {
   # launchd's default PATH is /usr/bin:/bin; the CLI must run directly (no bash in front).
   local direct
   direct=$(env -i HOME="$H" PATH=/usr/bin:/bin "$PINGER" version 2>&1)
-  assert_eq "CLI runs directly under launchd's PATH=/usr/bin:/bin" "pinger 0.0.3" "$direct"
+  assert_eq "CLI runs directly under launchd's PATH=/usr/bin:/bin" "pinger 0.1.0" "$direct"
   assert_contains "plist RunAtLoad" "$plist" "<key>RunAtLoad</key>"
   assert_contains "plist KeepAlive only on failure" "$plist" "<key>SuccessfulExit</key>"
   assert_contains "plist passes API override" "$plist" "<string>$MOCK_URL</string>"
@@ -293,7 +306,7 @@ t_install_macos() {
   assert_contains "ping has X-Device-Id header" "$req" "x-device-id=$ID1"
   assert_contains "ping body has deviceId" "$req" "\"deviceId\":\"$ID1\""
   assert_contains "ping body has source macos" "$req" '"source":"macos"'
-  assert_contains "ping body has appVersion" "$req" '"appVersion":"0.0.3"'
+  assert_contains "ping body has appVersion" "$req" '"appVersion":"0.1.0"'
   assert_contains "ping body has osVersion" "$req" '"osVersion":"'
   assert_contains "ping body has ISO timestamp" "$req" '"timestamp":"20'
   assert_contains "ping goes to /v1/ping" "$req" "POST /v1/ping "
@@ -459,27 +472,27 @@ t_reinstall() {
 }
 
 t_versioning() {
-  begin "version 0.0.3 and pinned install URLs"
-  assert_eq "bin/pinger PINGER_VERSION is 0.0.3" 'PINGER_VERSION="0.0.3"' \
+  begin "version 0.1.0 and pinned install URLs"
+  assert_eq "bin/pinger PINGER_VERSION is 0.1.0" 'PINGER_VERSION="0.1.0"' \
     "$(grep '^PINGER_VERSION=' "$REPO/bin/pinger")"
-  assert_eq "install.sh INSTALLER_VERSION is 0.0.3" 'INSTALLER_VERSION="0.0.3"' \
+  assert_eq "install.sh INSTALLER_VERSION is 0.1.0" 'INSTALLER_VERSION="0.1.0"' \
     "$(grep '^INSTALLER_VERSION=' "$REPO/install.sh")"
-  assert_eq "CLI_URL_DEFAULT pinned to v0.0.3" \
-    'CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.0.3/bin/pinger"' \
+  assert_eq "CLI_URL_DEFAULT pinned to v0.1.0" \
+    'CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.1.0/bin/pinger"' \
     "$(grep '^CLI_URL_DEFAULT=' "$REPO/install.sh")"
   local hits
   hits=$(grep -n 'usepinger/install/HEAD' "$REPO/install.sh" "$REPO/README.md" "$REPO/bin/pinger")
   assert_eq "no HEAD install URLs left" "" "$hits"
-  hits=$(grep -c 'raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh' "$REPO/README.md")
-  check "README uses the v0.0.3 install URL" test "$hits" -ge 4
-  assert_contains "README uninstall one-liner uses v0.0.3" "$(file_text "$REPO/README.md")" \
-    'install/v0.0.3/install.sh)" -- --uninstall'
-  assert_contains "install.sh header uninstall one-liner uses v0.0.3" "$(head -n 20 "$REPO/install.sh")" \
-    'install/v0.0.3/install.sh)" -- --uninstall'
+  hits=$(grep -c 'raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh' "$REPO/README.md")
+  check "README uses the v0.1.0 install URL" test "$hits" -ge 4
+  assert_contains "README uninstall one-liner uses v0.1.0" "$(file_text "$REPO/README.md")" \
+    'install/v0.1.0/install.sh)" -- --uninstall'
+  assert_contains "install.sh header uninstall one-liner uses v0.1.0" "$(head -n 20 "$REPO/install.sh")" \
+    'install/v0.1.0/install.sh)" -- --uninstall'
   assert_contains "install.sh has a Last updated stamp" "$(head -n 6 "$REPO/install.sh")" "# Last updated: 20"
   new_home Darwin
   OUT=$(run bash "$REPO/install.sh" --help 2>&1)
-  assert_contains "installer help shows version" "$OUT" "version 0.0.3"
+  assert_contains "installer help shows version" "$OUT" "version 0.1.0"
   assert_contains "installer help mentions pinger set-id" "$OUT" "pinger set-id <Device ID>"
 
   # Without PINGER_CLI_URL and outside a checkout, the installer downloads from the pin.
@@ -491,8 +504,8 @@ t_versioning() {
     PINGER_OS=Darwin bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
   RC=$?
   assert_eq "installer aborts when the pinned download fails" 1 "$RC"
-  assert_contains "installer downloads the CLI from the v0.0.3 tag" "$(file_text "$H/.stub/curl.log")" \
-    "https://raw.githubusercontent.com/usepinger/install/v0.0.3/bin/pinger"
+  assert_contains "installer downloads the CLI from the v0.1.0 tag" "$(file_text "$H/.stub/curl.log")" \
+    "https://raw.githubusercontent.com/usepinger/install/v0.1.0/bin/pinger"
 }
 
 t_interval() {
@@ -538,14 +551,21 @@ t_interval() {
   assert_not_contains "no service stop for 200s" "$(stub_calls)" "bootout"
 }
 
-# halt_checks <status> <expected reason> <expected stop call>: shared post-halt assertions.
+# halt_checks <status> <expected reason> <expected service call|-none>: shared post-halt assertions.
+# A manual rejection restarts the installed service in halted mode; the daemon keeps running.
 halt_checks() {
-  local status="$1" reason="$2" stop_call="$3" before
+  local status="$1" reason="$2" svc_call="$3" before
   assert_eq "state halted" halted "$(state_of state)"
   assert_eq "halted HTTP status recorded" "$status" "$(state_of halted_http_status)"
   assert_eq "halted reason recorded" "$reason" "$(state_of halted_reason)"
   check "halted timestamp recorded" test -n "$(state_of halted_at)"
-  assert_contains "service stopped ($stop_call)" "$(stub_calls)" "$stop_call"
+  check "first rejection time recorded" test -n "$(state_of orphan_first_seen_epoch)"
+  if [ "$svc_call" = -none ]; then
+    assert_not_contains "daemon does not stop its own service" "$(stub_calls)" "bootout"
+    assert_not_contains "daemon does not stop its systemd unit" "$(stub_calls)" "stop"
+  else
+    assert_contains "installed service restarted in halted mode ($svc_call)" "$(stub_calls)" "$svc_call"
+  fi
 
   mock_set 200 300
   before=$(mock_count)
@@ -554,10 +574,9 @@ halt_checks() {
   RC=$?
   assert_eq "pinger ping refuses while halted (exit 2)" 2 "$RC"
   assert_contains "halted notice explains recovery" "$OUT" "pinger set-id <Device ID>"
-  OUT=$(run "$PINGER" daemon 2>&1)
+  OUT=$(run PINGER_DAEMON_MAX_LOOPS=5 "$PINGER" daemon 2>&1)
   RC=$?
-  assert_eq "daemon exits 0 immediately while halted" 0 "$RC"
-  run PINGER_DAEMON_MAX_LOOPS=5 "$PINGER" daemon >/dev/null 2>&1
+  assert_eq "halted daemon exits 0 after max loops" 0 "$RC"
   OUT=$(run "$PINGER" start 2>&1)
   RC=$?
   assert_eq "pinger start refuses while halted (exit 2)" 2 "$RC"
@@ -565,6 +584,7 @@ halt_checks() {
   assert_not_contains "service not restarted while halted" "$(stub_calls)" "bootstrap"
   assert_not_contains "systemd service not restarted while halted" "$(stub_calls)" "restart"
   assert_contains "daemon logs why it is not pinging" "$(file_text "$H/.config/pinger/pinger.log")" "pinging is halted"
+  check "halted daemon sleeps between local checks" grep -q '^sleep ' "$STUB_LOG"
 }
 
 t_halt_401_ping() {
@@ -580,7 +600,7 @@ t_halt_401_ping() {
   assert_eq "ping exits 2 on 401" 2 "$RC"
   assert_eq "exactly one request" $((before + 1)) "$(mock_count)"
   assert_contains "reports rejection" "$OUT" "ERROR: the server rejected Device ID $ID1 (HTTP 401: Invalid Device ID)"
-  halt_checks 401 "Invalid Device ID" "launchctl bootout gui/$(id -u)/com.usepinger.pinger"
+  halt_checks 401 "Invalid Device ID" "launchctl bootstrap gui/$(id -u) $PLIST"
 }
 
 t_halt_403_daemon() {
@@ -596,9 +616,9 @@ t_halt_403_daemon() {
   RC=$?
   assert_eq "daemon exits 0 after halt (no KeepAlive relaunch)" 0 "$RC"
   assert_eq "daemon made exactly one request" $((before + 1)) "$(mock_count)"
-  assert_not_contains "daemon did not sleep after the rejection" "$(stub_calls)" "sleep"
+  assert_not_contains "daemon did not wait a ping interval after the rejection" "$(stub_calls)" "sleep 300"
   check "daemon removed its pid file" test ! -e "$H/.config/pinger/daemon.pid"
-  halt_checks 403 "Forbidden" "launchctl bootout gui/$(id -u)/com.usepinger.pinger"
+  halt_checks 403 "Forbidden" -none
 }
 
 t_halt_linux() {
@@ -612,7 +632,7 @@ t_halt_linux() {
   before=$(mock_count)
   run PINGER_DAEMON_MAX_LOOPS=5 "$PINGER" daemon >/dev/null 2>&1
   assert_eq "daemon made exactly one request" $((before + 1)) "$(mock_count)"
-  halt_checks 401 "Invalid Device ID" "systemctl --user stop --no-block pinger.service"
+  halt_checks 401 "Invalid Device ID" -none
 
   new_home Linux
   install_id "$ID1"
@@ -621,7 +641,7 @@ t_halt_linux() {
   OUT=$(run "$PINGER" ping 2>&1)
   RC=$?
   assert_eq "ping exits 2 on 403" 2 "$RC"
-  halt_checks 403 "Forbidden" "systemctl --user stop pinger.service"
+  halt_checks 403 "Forbidden" "systemctl --user restart pinger.service"
 }
 
 t_set_id() {
@@ -672,7 +692,10 @@ t_set_id() {
   RC=$?
   assert_eq "set-id with a rejected Device ID exits 2" 2 "$RC"
   assert_eq "halted again" halted "$(state_of state)"
-  assert_not_contains "service not started for a rejected Device ID" "$(stub_calls)" "bootstrap"
+  assert_not_contains "rejected Device ID: no 'service loaded' claim" "$OUT" "Background service:"
+  before=$(mock_count)
+  run PINGER_DAEMON_MAX_LOOPS=3 "$PINGER" daemon >/dev/null 2>&1
+  assert_eq "rejected Device ID: background service sends no pings" "$before" "$(mock_count)"
 }
 
 t_status() {
@@ -692,7 +715,8 @@ t_status() {
   OUT=$(run "$PINGER" status 2>&1)
   assert_contains "Device ID still plain text when halted" "$OUT" "Device ID:      $ID1"
   assert_contains "halted with reason" "$OUT" "State:          halted (HTTP 401: Invalid Device ID"
-  assert_contains "service unloaded" "$OUT" "launchd agent com.usepinger.pinger not loaded"
+  assert_contains "service stays loaded in halted mode" "$OUT" "launchd agent com.usepinger.pinger loaded"
+  assert_contains "status shows the notification schedule" "$OUT" "Notifications:  removed-device notification shown 1 time(s); next in about 60 min"
 
   mock_set 200 300
   run "$PINGER" set-id "$ID1" >/dev/null 2>&1
@@ -1000,12 +1024,301 @@ t_skip_service_and_xdg() {
   assert_contains "plist pins the config dir for launchd" "$(file_text "$PLIST")" "<string>$H/xdg/pinger</string>"
 }
 
+# ---------------------------------------------------------------------------
+# Removed-device (orphaned) notification
+# ---------------------------------------------------------------------------
+
+T0=1800000000
+notify_log() { file_text "$H/.stub/notify.log"; }
+notify_count() { if [ -f "$H/.stub/notify.log" ]; then wc -l <"$H/.stub/notify.log" | tr -d ' '; else echo 0; fi; }
+pinger_log() { file_text "$H/.config/pinger/pinger.log"; }
+# tick <epoch> [VAR=value ...]: two daemon loops at a mocked time (a ping plus a halted-mode check).
+tick() {
+  local t="$1"
+  shift
+  run PINGER_NOW_EPOCH="$t" PINGER_DAEMON_MAX_LOOPS=2 "$@" "$PINGER" daemon >/dev/null 2>&1
+}
+
+t_orphan_schedule() {
+  begin "removed-device notification: first, +1 hour, then daily (macOS, osascript)"
+  new_home Darwin
+  install_id "$ID1"
+  mock_set 401
+  state_put last_ping_epoch 0
+  local before
+  before=$(mock_count)
+  tick $T0
+  assert_eq "401 in the daemon: one request" $((before + 1)) "$(mock_count)"
+  assert_eq "401 in the daemon: halted" halted "$(state_of state)"
+  assert_eq "first rejection: exactly one notification" 1 "$(notify_count)"
+  assert_eq "first rejection time stored (epoch)" $T0 "$(state_of orphan_first_seen_epoch)"
+  assert_eq "last notified time stored (epoch)" $T0 "$(state_of orphan_last_notified_epoch)"
+  assert_eq "count stored" 1 "$(state_of orphan_notify_count)"
+  local n
+  n=$(notify_log)
+  assert_contains "macOS uses osascript display notification" "$n" "osascript [-e] [on run argv]"
+  assert_contains "notification title is Pinger" "$n" "[Pinger]"
+  assert_contains "notification body" "$n" "[This computer's Pinger client was removed from your dashboard and isn't sending pings. Reinstall it or remove it from this computer. To remove it: pinger uninstall]"
+  assert_contains "notification logged" "$(pinger_log)" "notification 1: removed-device desktop notification sent (osascript)"
+
+  before=$(mock_count)
+  tick $((T0 + 60))
+  tick $((T0 + 1800))
+  tick $((T0 + 3599))
+  assert_eq "no second notification before 1 hour" 1 "$(notify_count)"
+  assert_eq "halted daemon never pings" "$before" "$(mock_count)"
+  tick $((T0 + 3600))
+  assert_eq "reminder at +1 hour" 2 "$(notify_count)"
+  tick $((T0 + 3700))
+  tick $((T0 + 3600 + 86399))
+  assert_eq "no third notification before 24 hours after the reminder" 2 "$(notify_count)"
+  tick $((T0 + 3600 + 86400))
+  assert_eq "daily notification after 24 hours" 3 "$(notify_count)"
+  tick $((T0 + 3600 + 86400 + 43200))
+  assert_eq "no extra notification within the day" 3 "$(notify_count)"
+  tick $((T0 + 3600 + 2 * 86400))
+  assert_eq "next daily notification" 4 "$(notify_count)"
+  assert_eq "count is 4" 4 "$(state_of orphan_notify_count)"
+  assert_eq "still no pings while halted" "$before" "$(mock_count)"
+  assert_eq "each notification logged" 4 "$(pinger_log | grep -c 'removed-device desktop notification sent')"
+
+  # Restart / reboot: launchd RunAtLoad starts the daemon again; no burst.
+  local last
+  last=$(state_of orphan_last_notified_epoch)
+  clear_stub_log
+  tick $((last + 10))
+  tick $((last + 20))
+  tick $((last + 30))
+  assert_eq "no burst after daemon restarts/reboot" 4 "$(notify_count)"
+  OUT=$(run PINGER_NOW_EPOCH=$((last + 10)) PINGER_DAEMON_MAX_LOOPS=1 "$PINGER" daemon 2>&1)
+  assert_eq "halted daemon sleeps at most 15 minutes between checks" "sleep 900" "$(grep '^sleep' "$STUB_LOG" | tail -n 1)"
+  clear_stub_log
+  tick $((last + 86400 - 100))
+  assert_eq "halted daemon sleeps only until the next notification is due" "sleep 100" "$(grep '^sleep' "$STUB_LOG" | tail -n 1)"
+  tick $((last + 86400))
+  assert_eq "daily notification still on schedule after restarts" 5 "$(notify_count)"
+
+  # Clock going backwards: no early notification, wait restarts from now.
+  tick $((last - 5000))
+  assert_eq "clock moved backwards: no notification" 5 "$(notify_count)"
+  assert_eq "clock moved backwards: last notified reset to now" $((last - 5000)) "$(state_of orphan_last_notified_epoch)"
+  tick $((last - 5000 + 86399))
+  assert_eq "clock moved backwards: still waits a full day" 5 "$(notify_count)"
+
+  # A successful ping resets everything.
+  mock_set 200 300
+  OUT=$(run PINGER_NOW_EPOCH=$((T0 + 9 * 86400)) "$PINGER" set-id "$ID1" 2>&1)
+  assert_eq "set-id with an accepted ping clears halt" active "$(state_of state)"
+  assert_eq "schedule reset: no first-seen" "" "$(state_of orphan_first_seen_epoch)"
+  assert_eq "schedule reset: no last-notified" "" "$(state_of orphan_last_notified_epoch)"
+  assert_eq "schedule reset: no count" "" "$(state_of orphan_notify_count)"
+  mock_set 401
+  state_put last_ping_epoch 0
+  tick $((T0 + 10 * 86400))
+  assert_eq "after a reset, a new rejection notifies right away" 6 "$(notify_count)"
+  assert_eq "after a reset, count starts at 1" 1 "$(state_of orphan_notify_count)"
+
+  # A plain accepted ping (not set-id) also resets the schedule.
+  state_put state active
+  mock_set 200 300
+  run "$PINGER" ping >/dev/null 2>&1
+  assert_eq "accepted ping resets the schedule" "" "$(state_of orphan_notify_count)$(state_of orphan_first_seen_epoch)"
+}
+
+t_orphan_manual() {
+  begin "removed-device notification: manual ping / installer test ping, pinger stop"
+  new_home Darwin
+  install_id "$ID1"
+  mock_set 401
+  clear_stub_log
+  OUT=$(run PINGER_NOW_EPOCH=$T0 "$PINGER" ping 2>&1)
+  assert_eq "manual 401: no desktop notification (the terminal shows the error)" 0 "$(notify_count)"
+  assert_contains "manual 401: mentions the reminder and uninstall" "$OUT" "pinger uninstall"
+  assert_eq "manual 401 counts as the first notification" 1 "$(state_of orphan_notify_count)"
+  assert_contains "manual 401: logged" "$(pinger_log)" "notification 1: shown in the terminal"
+  assert_contains "manual 401: installed service restarted in halted mode" "$(stub_calls)" "launchctl bootstrap"
+  local before
+  before=$(mock_count)
+  tick $T0
+  tick $((T0 + 1000))
+  assert_eq "no duplicate notification right after a manual 401" 0 "$(notify_count)"
+  tick $((T0 + 3600))
+  assert_eq "desktop reminder 1 hour after a manual 401" 1 "$(notify_count)"
+  assert_eq "no pings while halted" "$before" "$(mock_count)"
+
+  # pinger stop while halted: no notifications, daemon exits, stays halted.
+  clear_stub_log
+  OUT=$(run "$PINGER" stop 2>&1)
+  assert_eq "stop keeps the halt" halted "$(state_of state)"
+  assert_contains "stop unloads the service" "$(stub_calls)" "launchctl bootout"
+  OUT=$(run "$PINGER" status 2>&1)
+  assert_contains "status shows notifications off" "$OUT" "Notifications:  off (stopped with 'pinger stop')"
+  tick $((T0 + 3600 + 86400))
+  tick $((T0 + 3600 + 5 * 86400))
+  assert_eq "no notifications after pinger stop" 1 "$(notify_count)"
+  OUT=$(run "$PINGER" start 2>&1)
+  RC=$?
+  assert_eq "start still refuses while halted" 2 "$RC"
+
+  # Stopped first, then a manual 401: no service start, no notifications.
+  new_home Darwin
+  install_id "$ID1"
+  run "$PINGER" stop >/dev/null 2>&1
+  mock_set 401
+  clear_stub_log
+  run PINGER_NOW_EPOCH=$T0 "$PINGER" ping >/dev/null 2>&1
+  assert_eq "stopped then 401: halted" halted "$(state_of state)"
+  assert_not_contains "stopped then 401: service not started" "$(stub_calls)" "bootstrap"
+  tick $((T0 + 7200))
+  assert_eq "stopped then 401: no notifications" 0 "$(notify_count)"
+
+  # Installed with --no-service: a manual 401 never installs a service.
+  new_home Darwin
+  run bash "$REPO/install.sh" --device-id "$ID1" --no-service >/dev/null 2>&1
+  mock_set 401
+  clear_stub_log
+  run "$PINGER" ping >/dev/null 2>&1
+  check "--no-service: no plist written by a manual 401" test ! -e "$PLIST"
+  assert_eq "--no-service: no launchctl calls" "" "$(stub_calls)"
+
+  # Installer test ping rejected: one terminal message, reminders later, no duplicates.
+  new_home Darwin
+  mock_set 401
+  OUT=$(run PINGER_NOW_EPOCH=$T0 bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "installer with a rejected Device ID exits 1" 1 "$RC"
+  assert_eq "installer rejection: no desktop notification" 0 "$(notify_count)"
+  assert_eq "installer rejection recorded once" 1 "$(state_of orphan_notify_count)"
+  tick $((T0 + 60))
+  assert_eq "installer rejection: no duplicate from the daemon" 0 "$(notify_count)"
+  mock_set 200 300
+  install_id "$ID1"
+  assert_eq "reinstall keeps the saved Device ID and resets the schedule" "" "$(state_of orphan_notify_count)"
+  run "$PINGER" uninstall --yes >/dev/null 2>&1
+  check "uninstall removes the state (and schedule)" test ! -e "$H/.config/pinger"
+}
+
+t_orphan_classification() {
+  begin "removed-device notification: only 401/403 trigger it"
+  new_home Darwin
+  install_id "$ID1"
+  local code
+  for code in 500 502 503 429 400 404 405; do
+    mock_set "$code"
+    state_put last_ping_epoch 0
+    tick $T0
+    tick $((T0 + 7200))
+    assert_eq "HTTP $code: not halted" active "$(state_of state)"
+    assert_eq "HTTP $code: no notification" 0 "$(notify_count)"
+    assert_eq "HTTP $code: no schedule state" "" "$(state_of orphan_first_seen_epoch)$(state_of orphan_notify_count)"
+  done
+  state_put last_ping_epoch 0
+  tick $T0 PINGER_API_URL=http://127.0.0.1:1/v1/ping
+  assert_eq "network error: not halted" active "$(state_of state)"
+  assert_eq "network error: no notification" 0 "$(notify_count)"
+  state_put last_ping_epoch 0
+  tick $T0 PINGER_API_URL=http://nonexistent.invalid/v1/ping
+  assert_eq "DNS failure: no notification" 0 "$(notify_count)"
+  assert_eq "network errors: no schedule state" "" "$(state_of orphan_first_seen_epoch)$(state_of orphan_notify_count)"
+
+  # Timeout: a server that accepts the connection but never answers.
+  local port pid
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  python3 -c 'import socket,time,sys; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1",int(sys.argv[1]))); s.listen(5); c=s.accept(); time.sleep(60)' "$port" &
+  pid=$!
+  sleep 0.3
+  mkdir -p "$H/fastcurl"
+  printf '#!/bin/sh\nexec /usr/bin/curl "$@" --max-time 1\n' >"$H/fastcurl/curl"
+  chmod +x "$H/fastcurl/curl"
+  state_put last_ping_epoch 0
+  tick $T0 PINGER_API_URL="http://127.0.0.1:$port/v1/ping" PATH="$H/fastcurl:$FAKEBIN:/usr/bin:/bin:/usr/sbin:/sbin"
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  assert_contains "timeout recorded as a network error" "$(state_of last_ping_result)" "request timed out"
+  assert_eq "timeout: no notification" 0 "$(notify_count)"
+  assert_eq "timeout: not halted" active "$(state_of state)"
+
+  # 401 and 403 do trigger it.
+  mock_set 403
+  state_put last_ping_epoch 0
+  tick $T0
+  assert_eq "HTTP 403 triggers the notification" 1 "$(notify_count)"
+  new_home Darwin
+  install_id "$ID1"
+  mock_set 401
+  state_put last_ping_epoch 0
+  tick $T0
+  assert_eq "HTTP 401 triggers the notification" 1 "$(notify_count)"
+}
+
+t_orphan_linux() {
+  begin "removed-device notification on Linux (notify-send) and notifier failures"
+  new_home Linux
+  install_id "$ID1"
+  mock_set 401
+  state_put last_ping_epoch 0
+  tick $T0 XDG_RUNTIME_DIR="$H/run"
+  assert_eq "Linux: one notification" 1 "$(notify_count)"
+  assert_contains "Linux uses notify-send with title and body" "$(notify_log)" \
+    "notify-send [--app-name=Pinger] [Pinger] [This computer's Pinger client was removed from your dashboard"
+  assert_not_contains "Linux never calls osascript" "$(notify_log)" "osascript"
+  assert_not_contains "Linux daemon does not stop its unit" "$(stub_calls)" "stop --no-block"
+
+  # notify-send missing: silent no-op, logged, schedule still advances.
+  tick $((T0 + 3600)) XDG_RUNTIME_DIR="$H/run" PINGER_NOTIFY_SEND="$H/missing/notify-send"
+  assert_eq "missing notify-send: nothing shown" 1 "$(notify_count)"
+  assert_contains "missing notify-send: logged" "$(pinger_log)" "notification 2: removed-device desktop notification not shown (notify-send is not installed)"
+  assert_eq "missing notify-send: schedule still advances" 2 "$(state_of orphan_notify_count)"
+
+  # No session bus (SSH, cron, headless): skipped silently.
+  tick $((T0 + 3600 + 86400))
+  assert_eq "no DBUS/XDG_RUNTIME_DIR: notify-send not called" 1 "$(notify_count)"
+  assert_contains "no session: logged" "$(pinger_log)" "no desktop session"
+
+  # notify-send fails: no crash, daemon keeps going.
+  : >"$H/.stub/notify-fail"
+  OUT=$(run PINGER_NOW_EPOCH=$((T0 + 3600 + 2 * 86400)) PINGER_DAEMON_MAX_LOOPS=2 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent "$PINGER" daemon 2>&1)
+  RC=$?
+  assert_eq "failing notify-send: daemon still exits cleanly" 0 "$RC"
+  assert_eq "failing notify-send was attempted" 2 "$(notify_count)"
+  assert_contains "failing notify-send: logged" "$(pinger_log)" "not shown (notify-send failed"
+  assert_eq "failing notify-send: still halted, schedule advanced" "halted 4" "$(state_of state) $(state_of orphan_notify_count)"
+  rm -f "$H/.stub/notify-fail"
+
+  # macOS: failing osascript and terminal-notifier preference.
+  new_home Darwin
+  install_id "$ID1"
+  mock_set 401
+  state_put last_ping_epoch 0
+  : >"$H/.stub/notify-fail"
+  OUT=$(run PINGER_NOW_EPOCH=$T0 PINGER_DAEMON_MAX_LOOPS=3 "$PINGER" daemon 2>&1)
+  RC=$?
+  assert_eq "failing osascript: daemon exits cleanly" 0 "$RC"
+  assert_eq "failing osascript: attempted once" 1 "$(notify_count)"
+  assert_contains "failing osascript: logged" "$(pinger_log)" "not shown (osascript failed"
+  rm -f "$H/.stub/notify-fail"
+  tick $((T0 + 3600)) PINGER_TERMINAL_NOTIFIER="$FAKEBIN/terminal-notifier-stub"
+  assert_contains "terminal-notifier is preferred when present" "$(notify_log | tail -n 1)" \
+    "terminal-notifier-stub [-title] [Pinger] [-message] [This computer's Pinger client"
+  tick $((T0 + 3600 + 86400)) PINGER_OSASCRIPT="$H/missing/osascript"
+  assert_contains "no notifier available: logged as not shown" "$(pinger_log)" "not shown (no notifier available)"
+}
+
 t_real_env_untouched() {
   begin "real environment untouched"
   assert_eq "real LaunchAgent plist state unchanged" "$REAL_PLIST_BEFORE" "$(ls -l "$REAL_HOME/Library/LaunchAgents/com.usepinger.pinger.plist" 2>&1)"
-  assert_eq "real ~/.config/pinger state unchanged" "$REAL_CONFIG_BEFORE" "$(ls -la "$REAL_HOME/.config/pinger" 2>&1)"
+  # A real Pinger client may be running and rewrite its own state/log every minute, so
+  # compare the file names, the config contents and look for test Device IDs instead of mtimes.
+  assert_eq "real ~/.config/pinger files and config unchanged" "$REAL_CONFIG_BEFORE" "$(real_config_snapshot)"
+  assert_eq "no test Device IDs or test notifications in the real state/log" "" \
+    "$(grep -l -e "$ID1" -e "$ID2" -e "$ID3" "$REAL_HOME/.config/pinger/state" "$REAL_HOME/.config/pinger/pinger.log" 2>/dev/null)"
   assert_eq "real ~/.local/bin/pinger state unchanged" "$REAL_BIN_BEFORE" "$(ls -l "$REAL_HOME/.local/bin/pinger" 2>&1)"
   assert_eq "real shell startup files unchanged" "$REAL_RC_BEFORE" "$(rc_snapshot)"
+}
+
+real_config_snapshot() {
+  ls -a "$REAL_HOME/.config/pinger" 2>&1 | grep -v '\.tmp\.'
+  cksum "$REAL_HOME/.config/pinger/config" 2>&1
 }
 
 rc_snapshot() {
@@ -1028,7 +1341,7 @@ command -v curl >/dev/null 2>&1 || {
 
 REAL_HOME="$HOME"
 REAL_PLIST_BEFORE=$(ls -l "$REAL_HOME/Library/LaunchAgents/com.usepinger.pinger.plist" 2>&1)
-REAL_CONFIG_BEFORE=$(ls -la "$REAL_HOME/.config/pinger" 2>&1)
+REAL_CONFIG_BEFORE=$(real_config_snapshot)
 REAL_BIN_BEFORE=$(ls -l "$REAL_HOME/.local/bin/pinger" 2>&1)
 REAL_RC_BEFORE=$(rc_snapshot)
 
@@ -1058,6 +1371,10 @@ t_path_setup
 t_install_uninstall
 t_background_fallback
 t_skip_service_and_xdg
+t_orphan_schedule
+t_orphan_manual
+t_orphan_classification
+t_orphan_linux
 t_real_env_untouched
 
 echo

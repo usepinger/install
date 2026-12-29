@@ -7,16 +7,16 @@ the [dashboard](https://usepinger.com/dashboard), and you get a notification whe
 ## Install
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)"
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)"
 ```
 
-This installs version 0.0.3. The installer asks for your **Device ID** (the 12-character ID
+This installs version 0.1.0. The installer asks for your **Device ID** (the 12-character ID
 shown on the dashboard, for example `ab23cd45ef67`). To pass it without a prompt:
 
 ```bash
-PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)"
+PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)"
 # or
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)" -- --device-id ab23cd45ef67
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)" -- --device-id ab23cd45ef67
 ```
 
 Requirements: macOS or Linux, `bash` (macOS's built-in bash 3.2 is fine) and `curl`. No Node,
@@ -72,7 +72,7 @@ terminal that was open during the install), use the full path:
 or the one-line command, which works even if the CLI itself is gone:
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)" -- --uninstall
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)" -- --uninstall
 ```
 
 This removes the launchd agent or systemd unit, `~/.local/bin/pinger` and `~/.config/pinger/`.
@@ -89,7 +89,7 @@ the device on the dashboard.
 | `pinger ping` | Send one ping now and print the HTTP status and the next interval. |
 | `pinger status` | Show the Device ID, whether pinging is running, stopped or halted (and why), the last ping, the ping interval and the service state. |
 | `pinger start` | Start the background service. |
-| `pinger stop` | Stop the background service. It stays stopped after a reboot until `pinger start`. |
+| `pinger stop` | Stop the background service (and any removed-device notifications). It stays stopped after a reboot until `pinger start`. |
 | `pinger uninstall [--yes]` | Remove the background service, the CLI and its configuration. |
 | `pinger version` | Print the version. |
 | `pinger help` | Show help. |
@@ -108,9 +108,9 @@ again after the current interval.
 ## Recovering after a rejected Device ID (401/403)
 
 If the server answers **401** or **403** (for example, the device was deleted or its Device ID
-was rotated), pinger stops immediately: it records the halt in `~/.config/pinger/state`, stops
-the background service and sends no more pings, including after a reboot. `pinger status`
-shows the HTTP status, reason and time of the halt.
+was rotated), pinger halts immediately: it records the halt in `~/.config/pinger/state` and
+sends no more pings, including after a reboot. `pinger status` shows the HTTP status, reason
+and time of the halt.
 
 To recover, copy the Device ID from the [dashboard](https://usepinger.com/dashboard) and run:
 
@@ -121,13 +121,41 @@ pinger set-id <Device ID>
 This clears the halt, restarts the background service and sends a test ping. You don't need to
 reinstall. If the Device ID didn't change, run `pinger set-id` with the same ID.
 
+### Notification when the device was removed from your dashboard
+
+If you delete the device on the dashboard but leave the Pinger client on the computer, the
+server rejects its Device ID and the Pinger client shows a desktop notification:
+
+> **Pinger**: This computer's Pinger client was removed from your dashboard and isn't sending
+> pings. Reinstall it or remove it from this computer. To remove it: pinger uninstall
+
+- **When:** only when the server rejects the Device ID (HTTP 401 or 403). Network errors,
+  timeouts, DNS or TLS failures, 5xx, 429 and other errors such as 404 never trigger it.
+- **Schedule:** one notification at the first rejection, one reminder 1 hour later, then one
+  per day. A rejection seen by `pinger ping`, `pinger set-id` or the installer is already
+  reported in the terminal, so it counts as the first one and the desktop reminders follow.
+  The schedule is kept in `~/.config/pinger/state`, so restarts and reboots don't cause a
+  burst of notifications.
+- **How it keeps running while halted:** the background service (launchd agent or systemd user
+  service) stays up in a halted mode. It never pings; it only checks the saved state and the
+  clock every 15 minutes at most. It starts again at login or boot as usual.
+- **Reset:** as soon as a ping is accepted again (after `pinger set-id` or reinstalling), the
+  schedule resets.
+- **Turn it off:** `pinger stop` stops the notifications; `pinger uninstall` removes the Pinger
+  client and everything it saved.
+- **Where it shows:** macOS uses `osascript` (or `terminal-notifier` if installed); macOS may
+  still block it if notifications are turned off. Linux uses `notify-send`, which needs a
+  desktop session, so over SSH, on headless servers or without `notify-send` nothing is shown.
+  A failed notification never affects the Pinger client. Each notification (or attempt) is
+  logged in `~/.config/pinger/pinger.log`.
+
 ## Files
 
 | Path | Contents |
 | --- | --- |
 | `~/.local/bin/pinger` | The CLI. |
 | `~/.config/pinger/config` | `device_id=<Device ID>` (plain text). |
-| `~/.config/pinger/state` | Running/stopped/halted state, halt reason, last ping result and the server-driven ping interval. |
+| `~/.config/pinger/state` | Running/stopped/halted state, halt reason, last ping result, the server-driven ping interval and the removed-device notification schedule. |
 | `~/.config/pinger/pinger.log` | Service log (kept small automatically). |
 | `~/Library/LaunchAgents/com.usepinger.pinger.plist` | launchd agent (macOS). |
 | `~/.config/systemd/user/pinger.service` | systemd user service (Linux). |
@@ -144,8 +172,9 @@ The tests run every scenario against a temporary `HOME`, a local mock API
 (`tests/mock_server.py`, needs `python3`) and stub `launchctl`/`systemctl`/`sleep` commands, so
 they never touch your real launchd/systemd session, config or the production API. They cover
 install, reinstall (keeping the saved Device ID), the LaunchAgent and version pins, the
-automatic `PATH` setup, `install.sh --uninstall`, the server-driven interval, halting on 401/403, recovery with `set-id`, `status`, and
-retries on network/5xx/429 errors.
+automatic `PATH` setup, `install.sh --uninstall`, the server-driven interval, halting on 401/403, recovery with `set-id`, `status`,
+retries on network/5xx/429 errors, and the removed-device notification schedule (with a mocked
+clock and stub `osascript`/`notify-send`, so no real notification is shown).
 
 Environment variables for testing: `PINGER_API_URL` (API endpoint), `PINGER_CLI_URL` (where
 `install.sh` downloads the CLI), `PINGER_SKIP_SERVICE=1` (no background service),

@@ -4,13 +4,15 @@
 #
 # Sends POST https://ping.usepinger.com/v1/ping on the interval chosen by the
 # server. If the server rejects the Device ID (HTTP 401 or 403), all scheduled
-# pings halt until the user runs `pinger set-id <Device ID>`.
+# pings halt until the user runs `pinger set-id <Device ID>`. While halted, the
+# daemon stays up without pinging and shows a desktop notification on a schedule
+# (first rejection, +1 hour, then daily) saying the device was removed.
 #
 # Pure bash + curl. Works with macOS bash 3.2 / BSD tools and Linux GNU tools.
 # Everything below is wrapped in functions and started from the last line, so
 # the file can be replaced or removed while a copy of it is running.
 
-PINGER_VERSION="0.0.3"
+PINGER_VERSION="0.1.0"
 DEFAULT_API_URL="https://ping.usepinger.com/v1/ping"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 LAUNCHD_LABEL="com.usepinger.pinger"
@@ -18,6 +20,12 @@ SYSTEMD_UNIT="pinger.service"
 DEFAULT_INTERVAL=300
 MIN_INTERVAL=60
 MAX_INTERVAL=86400
+NOTIFY_TITLE="Pinger"
+NOTIFY_BODY="This computer's Pinger client was removed from your dashboard and isn't sending pings. Reinstall it or remove it from this computer. To remove it: pinger uninstall"
+ORPHAN_REMINDER_SECONDS=3600
+ORPHAN_DAILY_SECONDS=86400
+# Longest sleep in halted mode. Keeps reminders on time after the computer wakes from sleep.
+HALTED_CHECK_MAX=900
 NL='
 '
 
@@ -32,7 +40,10 @@ say() { printf '%s\n' "$*"; }
 err() { printf 'pinger: %s\n' "$*" >&2; }
 die() { err "$*"; exit 1; }
 now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-now_epoch() { date +%s; }
+# PINGER_NOW_EPOCH overrides the clock (tests only).
+now_epoch() {
+  if is_uint "${PINGER_NOW_EPOCH:-}"; then say "$PINGER_NOW_EPOCH"; else date +%s; fi
+}
 
 is_uint() {
   case "$1" in '' | *[!0-9]*) return 1 ;; esac
@@ -261,7 +272,7 @@ send_ping() {
 # Sends one ping and records the outcome in the state file.
 # Returns 0 when accepted, 1 on a transient failure (network, 5xx, 429, ...),
 # and 2 when the Device ID was rejected (401/403), after halting pinging.
-# Inside the daemon a rejection exits the process instead of returning.
+# Only 401/403 count as a rejection; 404, 405, 400, 429, 5xx and network errors are transient.
 ping_once() {
   local id status reason interval now
   id=$(get_device_id)
@@ -274,6 +285,7 @@ ping_once() {
       if is_uint "$interval"; then interval=$(clamp_interval "$interval"); else interval=$(current_interval); fi
       state_set last_ping_at "$now" last_ping_epoch "$(now_epoch)" last_ping_http_status "$status" \
         last_ping_result accepted last_success_at "$now" ping_interval_seconds "$interval"
+      orphan_reset
       PING_MESSAGE="HTTP $status accepted; next ping in ${interval}s (interval set by server)"
       log "ping ok for $id: $PING_MESSAGE"
       return 0
@@ -307,21 +319,184 @@ ping_once() {
   esac
 }
 
-# Records the halt first, then stops the background service, so the halt holds
-# even if stopping the service kills this process.
+# Records the halt and the first rejection for the removed-device notification.
+# No pings are sent while halted. Inside the daemon the main loop switches to
+# halted mode (local checks only). Outside it (pinger ping, set-id, the installer's
+# test ping) the terminal already shows the error, which counts as the first
+# notification; an installed background service is restarted so it runs in halted
+# mode and shows the reminders.
 halt_pinging() {
+  local prev
+  prev=$(state_get state)
   state_set state halted halted_http_status "$1" halted_reason "$2" halted_at "$(now_iso)"
+  # Respect an explicit 'pinger stop': stay quiet and do not start the service.
+  [ "$prev" = stopped ] && state_set user_stopped 1
   log "HALTED: server rejected the Device ID (HTTP $1: $2). No more pings until 'pinger set-id <Device ID>'."
-  if [ -n "${PINGER_IN_DAEMON:-}" ]; then
-    remove_pid_file
-    # With the default TERM action, unloading our own launchd job kills us
-    # right away instead of deadlocking until launchd's exit timeout.
-    trap - EXIT INT TERM
-    service_stop --self
-    # Exit 0: KeepAlive(SuccessfulExit=false) / Restart=on-failure never relaunch it.
-    exit 0
+  orphan_record_rejection
+  [ -n "${PINGER_IN_DAEMON:-}" ] && return 0
+  orphan_mark_shown_in_terminal
+  [ "$(state_get user_stopped)" = 1 ] || restart_installed_service
+  return 0
+}
+
+# Restarts the background service only if it is installed (never installs one).
+restart_installed_service() {
+  local pid
+  get_service_mode
+  case "$SERVICE_MODE" in
+    launchd) [ -f "$PLIST_PATH" ] || return 0 ;;
+    systemd) [ -f "$UNIT_PATH" ] || return 0 ;;
+    background)
+      pid=$(cat "$PID_FILE" 2>/dev/null)
+      is_uint "$pid" && pid_is_pinger "$pid" || return 0
+      ;;
+    *) return 0 ;;
+  esac
+  service_start >/dev/null 2>&1
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Removed-device ("orphaned") desktop notification
+# ---------------------------------------------------------------------------
+# State keys (epoch seconds) in the state file:
+#   orphan_first_seen_epoch     first 401/403 since the last accepted ping
+#   orphan_last_notified_epoch  last notification (or terminal message)
+#   orphan_notify_count         notifications so far
+# Schedule: 1st right away, 2nd 1 hour after the 1st, then 1 per day.
+# An accepted ping or 'pinger set-id' resets it.
+
+orphan_reset() {
+  kv_del "$STATE_FILE" orphan_first_seen_epoch orphan_last_notified_epoch orphan_notify_count
+}
+
+orphan_record_rejection() {
+  is_uint "$(state_get orphan_first_seen_epoch)" || state_set orphan_first_seen_epoch "$(now_epoch)"
+}
+
+orphan_count() {
+  local c
+  c=$(state_get orphan_notify_count)
+  if is_uint "$c"; then say "$((10#$c))"; else say 0; fi
+}
+
+orphan_mark_shown_in_terminal() {
+  local count
+  count=$(orphan_count)
+  [ "$count" -eq 0 ] || return 0
+  state_set orphan_last_notified_epoch "$(now_epoch)" orphan_notify_count 1
+  log "notification 1: shown in the terminal (HTTP $(state_get halted_http_status)); desktop reminders follow in 1 hour, then daily"
+}
+
+# Prints the epoch when the next notification is due.
+orphan_next_due() {
+  local now="$1" last count
+  last=$(state_get orphan_last_notified_epoch)
+  count=$(orphan_count)
+  if [ "$count" -eq 0 ] || ! is_uint "$last"; then
+    say "$now"
+  elif [ "$count" -eq 1 ]; then
+    say $((last + ORPHAN_REMINDER_SECONDS))
+  else
+    say $((last + ORPHAN_DAILY_SECONDS))
   fi
-  service_stop
+}
+
+# Evaluates the schedule from local state and the clock only (never contacts the
+# server) and shows a notification if one is due. Never fails.
+orphan_tick() {
+  local now first last count
+  now=$(now_epoch)
+  first=$(state_get orphan_first_seen_epoch)
+  if ! is_uint "$first" || [ "$first" -gt "$now" ]; then
+    state_set orphan_first_seen_epoch "$now"
+  fi
+  count=$(orphan_count)
+  last=$(state_get orphan_last_notified_epoch)
+  if [ "$count" -gt 0 ] && { ! is_uint "$last" || [ "$last" -gt "$now" ]; }; then
+    # Clock went backwards (or the state is damaged): restart the wait from now
+    # instead of notifying early or never.
+    state_set orphan_last_notified_epoch "$now"
+    log "clock moved backwards or notification state was incomplete; next reminder timed from now"
+    return 0
+  fi
+  [ "$(orphan_next_due "$now")" -le "$now" ] || return 0
+  count=$((count + 1))
+  # Record before notifying, so a crash in the notifier never causes a repeat.
+  state_set orphan_last_notified_epoch "$now" orphan_notify_count "$count"
+  if notify_desktop "$NOTIFY_TITLE" "$NOTIFY_BODY"; then
+    log "notification $count: removed-device desktop notification sent ($NOTIFY_RESULT)"
+  else
+    log "notification $count: removed-device desktop notification not shown ($NOTIFY_RESULT)"
+  fi
+  return 0
+}
+
+# Seconds to sleep in halted mode before the next local check (60 to HALTED_CHECK_MAX).
+orphan_wait_seconds() {
+  local now wait
+  now=$(now_epoch)
+  wait=$(($(orphan_next_due "$now") - now))
+  [ "$wait" -lt 60 ] && wait=60
+  [ "$wait" -gt "$HALTED_CHECK_MAX" ] && wait=$HALTED_CHECK_MAX
+  say "$wait"
+}
+
+# Runs a notifier with a time limit when timeout(1) exists. Output is discarded.
+run_notifier() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 15 "$@" </dev/null >/dev/null 2>&1
+  else
+    "$@" </dev/null >/dev/null 2>&1
+  fi
+}
+
+# notify_desktop <title> <body>: shows a desktop notification. Sets NOTIFY_RESULT.
+# Returns non-zero (and does nothing else) if no notifier works. The commands can
+# be overridden with PINGER_TERMINAL_NOTIFIER, PINGER_OSASCRIPT and PINGER_NOTIFY_SEND.
+notify_desktop() {
+  local title="$1" body="$2" tn osa ns
+  NOTIFY_RESULT="no notifier available"
+  case "$OS" in
+    Darwin)
+      tn="${PINGER_TERMINAL_NOTIFIER:-terminal-notifier}"
+      osa="${PINGER_OSASCRIPT:-osascript}"
+      if command -v "$tn" >/dev/null 2>&1; then
+        if run_notifier "$tn" -title "$title" -message "$body" -group "$LAUNCHD_LABEL"; then
+          NOTIFY_RESULT="terminal-notifier"
+          return 0
+        fi
+        NOTIFY_RESULT="terminal-notifier failed"
+      fi
+      if command -v "$osa" >/dev/null 2>&1; then
+        # Title and body are passed as arguments, so no AppleScript quoting is needed.
+        if run_notifier "$osa" -e 'on run argv' \
+          -e 'display notification (item 2 of argv) with title (item 1 of argv)' \
+          -e 'end run' "$title" "$body"; then
+          NOTIFY_RESULT="osascript"
+          return 0
+        fi
+        NOTIFY_RESULT="osascript failed; notifications may be turned off for this app"
+      fi
+      ;;
+    Linux)
+      ns="${PINGER_NOTIFY_SEND:-notify-send}"
+      if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+        NOTIFY_RESULT="no desktop session (DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR are unset)"
+        return 1
+      fi
+      if ! command -v "$ns" >/dev/null 2>&1; then
+        NOTIFY_RESULT="notify-send is not installed"
+        return 1
+      fi
+      if run_notifier "$ns" --app-name=Pinger "$title" "$body"; then
+        NOTIFY_RESULT="notify-send"
+        return 0
+      fi
+      NOTIFY_RESULT="notify-send failed; no desktop session?"
+      ;;
+  esac
+  return 1
 }
 
 print_halted_notice() {
@@ -338,7 +513,9 @@ report_ping() {
       ;;
     2)
       say "ERROR: the server rejected Device ID $(get_device_id) ($PING_MESSAGE)."
-      say "Pinging is halted and the background service was stopped; no more pings will be sent."
+      say "Pinging is halted; no more pings will be sent. If this device was removed from your"
+      say "dashboard, you will get a desktop notification in 1 hour and then daily until you"
+      say "set a valid Device ID or remove the Pinger client with: pinger uninstall"
       say "Copy the Device ID from $DASHBOARD_URL and run:"
       say "  pinger set-id <Device ID>"
       ;;
@@ -411,7 +588,8 @@ write_plist() {
 ${api_xml}  </dict>
   <key>RunAtLoad</key>
   <true/>
-  <!-- Relaunch only after a crash. The daemon exits 0 when halted or stopped. -->
+  <!-- Relaunch only after a crash. The daemon exits 0 when stopped. While halted it
+       stays up without pinging, only to show the removed-device notification. -->
   <key>KeepAlive</key>
   <dict>
     <key>SuccessfulExit</key>
@@ -445,7 +623,8 @@ Documentation=https://github.com/usepinger/install
 Type=simple
 ExecStart=$(systemd_quote "$BASH_BIN" exec) $(systemd_quote "$SELF" exec) daemon
 Environment=$(systemd_quote "PINGER_CONFIG_DIR=$CONFIG_DIR")
-${api_line}# Restart only after a crash. The daemon exits 0 when halted or stopped.
+${api_line}# Restart only after a crash. The daemon exits 0 when stopped. While halted it
+# stays up without pinging, only to show the removed-device notification.
 Restart=on-failure
 RestartSec=60
 
@@ -613,22 +792,34 @@ claim_pid_file() {
   say "$$" >"$PID_FILE"
 }
 
-daemon_should_run() {
+# Sets DAEMON_MODE: "ping", "halted" (no pings; only the local notification
+# schedule is checked) or "exit".
+daemon_mode() {
+  local prev="${DAEMON_MODE:-}"
   case "$(state_get state)" in
     halted)
-      log "pinging is halted (HTTP $(state_get halted_http_status): $(state_get halted_reason)); not pinging. Run 'pinger set-id <Device ID>' to resume."
-      return 1
+      if [ "$(state_get user_stopped)" = 1 ]; then
+        log "pinging is halted and was stopped with 'pinger stop'; not pinging, no notifications. Run 'pinger set-id <Device ID>' to resume."
+        DAEMON_MODE=exit
+        return 0
+      fi
+      DAEMON_MODE=halted
+      [ "$prev" = halted ] ||
+        log "pinging is halted (HTTP $(state_get halted_http_status): $(state_get halted_reason)); not pinging, only checking when to show the removed-device notification. Run 'pinger set-id <Device ID>' to resume."
+      return 0
       ;;
     stopped)
       log "stopped with 'pinger stop'; not pinging. Run 'pinger start' to resume."
-      return 1
+      DAEMON_MODE=exit
+      return 0
       ;;
   esac
   if ! valid_device_id "$(get_device_id)"; then
     log "no valid Device ID configured; not pinging. Run 'pinger set-id <Device ID>'."
-    return 1
+    DAEMON_MODE=exit
+    return 0
   fi
-  return 0
+  DAEMON_MODE=ping
 }
 
 pause() {
@@ -645,33 +836,49 @@ on_daemon_signal() {
 }
 
 cmd_daemon() {
-  local max="${PINGER_DAEMON_MAX_LOOPS:-0}" n=0 last now interval
+  local max="${PINGER_DAEMON_MAX_LOOPS:-0}" n=0 last now interval wait
   export PINGER_IN_DAEMON=1
   is_uint "$max" || max=0
+  DAEMON_MODE=""
   trap on_daemon_signal INT TERM
   trap remove_pid_file EXIT
   claim_pid_file || exit 0
   log "daemon started (pinger $PINGER_VERSION, pid $$, endpoint $API_URL)"
-  daemon_should_run || exit 0
+  daemon_mode
+  [ "$DAEMON_MODE" = exit ] && exit 0
 
   # After a restart, wait out the rest of the current interval instead of pinging again right away.
-  last=$(state_get last_ping_epoch)
-  now=$(now_epoch)
-  interval=$(current_interval)
-  if is_uint "$last" && [ "$last" -le "$now" ] && [ $((now - last)) -lt "$interval" ]; then
-    pause $((interval - (now - last)))
+  if [ "$DAEMON_MODE" = ping ]; then
+    last=$(state_get last_ping_epoch)
+    now=$(now_epoch)
+    interval=$(current_interval)
+    if is_uint "$last" && [ "$last" -le "$now" ] && [ $((now - last)) -lt "$interval" ]; then
+      pause $((interval - (now - last)))
+    fi
   fi
 
   while :; do
-    daemon_should_run || exit 0
-    rotate_log
-    ping_once
+    daemon_mode
+    case "$DAEMON_MODE" in
+      exit) exit 0 ;;
+      halted)
+        # Halted: never contacts the server; only reads local state and the clock.
+        orphan_tick || true
+        wait=$(orphan_wait_seconds)
+        ;;
+      *)
+        rotate_log
+        ping_once
+        # After a rejection, switch to halted mode right away (no ping interval wait).
+        if [ $? -eq 2 ]; then wait=0; else wait=$(current_interval); fi
+        ;;
+    esac
     n=$((n + 1))
     if [ "$max" -gt 0 ] && [ "$n" -ge "$max" ]; then
-      log "daemon exiting after $n ping(s) (PINGER_DAEMON_MAX_LOOPS)"
+      log "daemon exiting after $n loop(s) (PINGER_DAEMON_MAX_LOOPS)"
       exit 0
     fi
-    pause "$(current_interval)"
+    [ "$wait" -gt 0 ] && pause "$wait"
   done
 }
 
@@ -704,7 +911,8 @@ cmd_set_id() {
   save_device_id "$id" || die "could not write $CONFIG_FILE"
   is_halted && was_halted=1
   state_set state active || die "could not write $STATE_FILE"
-  kv_del "$STATE_FILE" halted_http_status halted_reason halted_at
+  kv_del "$STATE_FILE" halted_http_status halted_reason halted_at user_stopped
+  orphan_reset
   say "Device ID set to $id ($CONFIG_FILE)."
   [ -n "$was_halted" ] && say "Cleared the halted state; pinging resumes."
 
@@ -750,7 +958,13 @@ cmd_start() {
 
 cmd_stop() {
   [ $# -eq 0 ] || die "usage: pinger stop"
-  is_halted || state_set state stopped || die "could not write $STATE_FILE"
+  if is_halted; then
+    # Stay halted (so 'pinger start' still asks for a Device ID) but stop the
+    # removed-device notifications.
+    state_set user_stopped 1 || die "could not write $STATE_FILE"
+  else
+    state_set state stopped || die "could not write $STATE_FILE"
+  fi
   service_stop
   say "Pinger stopped; no scheduled pings will be sent. Resume with: pinger start"
 }
@@ -768,6 +982,16 @@ cmd_status() {
     halted)
       say "State:          halted (HTTP $(state_get halted_http_status): $(state_get halted_reason), at $(state_get halted_at))"
       say "                No pings are sent. Fix: pinger set-id <Device ID from $DASHBOARD_URL>"
+      if [ "$(state_get user_stopped)" = 1 ]; then
+        say "Notifications:  off (stopped with 'pinger stop')"
+      else
+        local count next now
+        count=$(orphan_count)
+        now=$(now_epoch)
+        next=$(( $(orphan_next_due "$now") - now ))
+        [ "$next" -lt 0 ] && next=0
+        say "Notifications:  removed-device notification shown $count time(s); next in about $(( (next + 59) / 60 )) min"
+      fi
       ;;
     stopped)
       say "State:          stopped (resume with: pinger start)"
@@ -866,6 +1090,8 @@ Commands:
 
 The ping interval is set by the server. If the server rejects the Device ID
 (HTTP 401 or 403), pinging halts until you run: pinger set-id <Device ID>
+While halted, a desktop notification says the device was removed from your
+dashboard (right away, 1 hour later, then daily). 'pinger stop' turns it off.
 Find your Device ID at $DASHBOARD_URL
 EOF
 }
