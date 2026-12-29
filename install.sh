@@ -2,16 +2,16 @@
 #
 # Pinger installer for macOS and Linux (https://usepinger.com).
 #
-# Last updated: 2026-12-25 10:06 CST
+# Last updated: 2026-12-29 11:42 CST
 #
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)"
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)"
 #
 # Non-interactive:
-#   PINGER_DEVICE_ID=<Device ID> /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)"
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)" -- --device-id <Device ID>
+#   PINGER_DEVICE_ID=<Device ID> /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)"
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)" -- --device-id <Device ID>
 #
 # Uninstall (works even when pinger is not on your PATH; add --yes to skip the confirmation):
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.0.3/install.sh)" -- --uninstall
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.1.0/install.sh)" -- --uninstall
 #
 # Installs ~/.local/bin/pinger, adds ~/.local/bin to your PATH in your shell startup
 # file if needed, saves the Device ID in ~/.config/pinger/, registers a launchd agent
@@ -22,9 +22,9 @@
 
 set -u
 
-INSTALLER_VERSION="0.0.3"
+INSTALLER_VERSION="0.1.0"
 # Pinned to the release tag matching INSTALLER_VERSION, so the CLI version matches the installer.
-CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.0.3/bin/pinger"
+CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.1.0/bin/pinger"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 NL='
 '
