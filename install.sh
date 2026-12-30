@@ -2,29 +2,32 @@
 #
 # Pinger installer for macOS and Linux (https://usepinger.com).
 #
-# Last updated: 2026-12-29 12:07 CST
+# Last updated: 2026-12-30 12:40 CST
 #
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)"
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)"
 #
 # Non-interactive:
-#   PINGER_DEVICE_ID=<Device ID> /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)"
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)" -- --device-id <Device ID>
+#   PINGER_DEVICE_ID=<Device ID> /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)"
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)" -- --device-id <Device ID>
 #
 # Uninstall (works even when pinger is not on your PATH; add --yes to skip the confirmation):
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)" -- --uninstall
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)" -- --uninstall
 #
-# Installs ~/.local/bin/pinger, adds ~/.local/bin to your PATH in your shell startup
-# file if needed, saves the Device ID in ~/.config/pinger/, registers a launchd agent
-# (macOS) or systemd user service (Linux) and sends a test ping.
+# Installs ~/.local/bin/pinger (a downloaded CLI must match the pinned SHA-256),
+# adds ~/.local/bin to your PATH in your shell startup file if needed, saves the
+# Device ID in ~/.config/pinger/ (directory 700, files 600), registers a launchd
+# agent (macOS) or systemd user service (Linux) and sends a test ping.
 # Re-running it upgrades the CLI and keeps the saved Device ID without asking; pass
 # --device-id <Device ID> (or PINGER_DEVICE_ID) to replace it, or run
 # `pinger set-id <Device ID>` later.
 
 set -u
 
-INSTALLER_VERSION="0.2.0"
+INSTALLER_VERSION="0.2.1"
 # Pinned to the release tag matching INSTALLER_VERSION, so the CLI version matches the installer.
-CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.2.0/bin/pinger"
+CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.2.1/bin/pinger"
+# SHA-256 of bin/pinger at that tag. A downloaded CLI must match it exactly.
+CLI_SHA256_DEFAULT="2230ee2edc23212416bcec919c5aed717a7b39bc39db44b45fd7e2904d595248"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 NL='
 '
@@ -114,10 +117,45 @@ prompt_device_id() {
   DEVICE_ID="$id"
 }
 
+# Prints the SHA-256 of a file (lowercase hex), using shasum (macOS) or sha256sum (Linux).
+sha256_of() {
+  local out
+  if command -v shasum >/dev/null 2>&1; then
+    out=$(shasum -a 256 "$1" 2>/dev/null) || return 1
+  elif command -v sha256sum >/dev/null 2>&1; then
+    out=$(sha256sum "$1" 2>/dev/null) || return 1
+  else
+    return 2
+  fi
+  printf '%s' "${out%% *}" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+# The SHA-256 the downloaded CLI must have. PINGER_CLI_SHA256 is only honored together
+# with a custom PINGER_CLI_URL (tests); the default download always uses the pinned hash.
+expected_cli_sha256() {
+  if [ -n "${PINGER_CLI_URL:-}" ] && [ -n "${PINGER_CLI_SHA256:-}" ]; then
+    printf '%s' "$PINGER_CLI_SHA256" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+  else
+    printf '%s' "$CLI_SHA256_DEFAULT"
+  fi
+}
+
+verify_cli_sha256() {
+  local url="$1" file="$2" expected actual rc
+  expected=$(expected_cli_sha256)
+  actual=$(sha256_of "$file")
+  rc=$?
+  [ "$rc" -eq 2 ] && abort "Cannot verify the pinger CLI downloaded from $url: neither 'shasum' nor 'sha256sum' is installed. Install one of them and re-run the installer."
+  [ "$rc" -eq 0 ] && [ -n "$actual" ] || abort "Could not compute the SHA-256 of the pinger CLI downloaded from $url."
+  [ "$actual" = "$expected" ] ||
+    abort "The pinger CLI downloaded from $url failed SHA-256 verification (expected $expected, got $actual). Nothing was installed."
+}
+
 fetch_cli() {
   local url="$1" dest="$2"
   curl -fsSL --retry 2 --connect-timeout 15 -o "$dest" "$url" ||
     abort "Failed to download the pinger CLI from $url"
+  verify_cli_sha256 "$url" "$dest"
   head -n 1 "$dest" | grep -q '^#!.*bash' || abort "The file downloaded from $url is not the pinger CLI."
   bash -n "$dest" 2>/dev/null || abort "The pinger CLI downloaded from $url failed a syntax check."
 }

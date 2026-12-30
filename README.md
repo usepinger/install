@@ -7,16 +7,16 @@ the [dashboard](https://usepinger.com/dashboard), and you get a notification whe
 ## Install
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)"
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)"
 ```
 
-This installs version 0.2.0. The installer asks for your **Device ID** (the 12-character ID
+This installs version 0.2.1. The installer asks for your **Device ID** (the 12-character ID
 shown on the dashboard, for example `ab23cd45ef67`). To pass it without a prompt:
 
 ```bash
-PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)"
+PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)"
 # or
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)" -- --device-id ab23cd45ef67
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)" -- --device-id ab23cd45ef67
 ```
 
 Requirements: macOS or Linux, `bash` (macOS's built-in bash 3.2 is fine) and `curl`. No Node,
@@ -72,7 +72,7 @@ terminal that was open during the install), use the full path:
 or the one-line command, which works even if the CLI itself is gone:
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh)" -- --uninstall
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)" -- --uninstall
 ```
 
 This removes the launchd agent or systemd unit, `~/.local/bin/pinger` and `~/.config/pinger/`.
