@@ -15,7 +15,7 @@
 # Everything below is wrapped in functions and started from the last line, so
 # the file can be replaced or removed while a copy of it is running.
 
-PINGER_VERSION="0.2.0"
+PINGER_VERSION="0.2.1"
 DEFAULT_API_URL="https://ping.usepinger.com/v1/ping"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 LAUNCHD_LABEL="com.usepinger.pinger"
@@ -37,7 +37,10 @@ UPDATE_CHECK_JITTER_SECONDS=28800
 NL='
 '
 
-umask 022
+# Files pinger creates are private to the user: the config directory is 700 and
+# config, state, pinger.log, daemon.pid and temporary files are 600. The launchd
+# plist and systemd unit are made 644 explicitly.
+umask 077
 export LC_ALL=C
 
 # ---------------------------------------------------------------------------
@@ -87,6 +90,7 @@ init() {
   BASH_BIN=/bin/bash
   [ -x "$BASH_BIN" ] || BASH_BIN="${BASH:-bash}"
   resolve_self
+  secure_config_dir
 }
 
 resolve_self() {
@@ -97,6 +101,24 @@ resolve_self() {
   esac
   dir=$(cd "$(dirname "$src")" 2>/dev/null && pwd) || dir=$(dirname "$src")
   SELF="$dir/$(basename "$src")"
+}
+
+# Creates the config directory if needed and keeps it and its files private
+# (directory 700, files 600), including installs made before 0.2.1.
+ensure_config_dir() {
+  mkdir -p "$CONFIG_DIR" || return 1
+  secure_config_dir
+}
+
+# Tightens an existing config directory to 700 and its Pinger files to 600.
+secure_config_dir() {
+  local f
+  [ -d "$CONFIG_DIR" ] || return 0
+  chmod 700 "$CONFIG_DIR" 2>/dev/null
+  for f in "$CONFIG_FILE" "$STATE_FILE" "$PID_FILE" "$LOG_FILE" "$CONFIG_DIR"/*.tmp.*; do
+    [ -f "$f" ] && chmod 600 "$f" 2>/dev/null
+  done
+  return 0
 }
 
 # Key/value files ("key=value" per line) for config and state.
@@ -115,7 +137,7 @@ kv_set() {
     keys="$keys${keys:+|}$k"
     lines="$lines$k=$v$NL"
   done
-  mkdir -p "$(dirname "$file")" || return 1
+  ensure_config_dir || return 1
   tmp="$file.tmp.$$"
   {
     [ -f "$file" ] && grep -v -E "^($keys)=" "$file"
@@ -140,7 +162,7 @@ state_set() { kv_set "$STATE_FILE" "$@"; }
 is_halted() { [ "$(state_get state)" = halted ]; }
 
 log() {
-  mkdir -p "$CONFIG_DIR" 2>/dev/null
+  [ -d "$CONFIG_DIR" ] || ensure_config_dir 2>/dev/null
   printf '%s %s\n' "$(now_iso)" "$*" >>"$LOG_FILE" 2>/dev/null
 }
 
@@ -177,7 +199,7 @@ get_device_id() { normalize_device_id "$(kv_get "$CONFIG_FILE" device_id)"; }
 
 save_device_id() {
   local tmp
-  mkdir -p "$CONFIG_DIR" || return 1
+  ensure_config_dir || return 1
   tmp="$CONFIG_FILE.tmp.$$"
   {
     say "# Pinger configuration (https://usepinger.com)."
@@ -669,7 +691,7 @@ systemd_quote() {
 
 write_plist() {
   local tmp api_xml=""
-  mkdir -p "$(dirname "$PLIST_PATH")" "$CONFIG_DIR" || return 1
+  mkdir -p "$(dirname "$PLIST_PATH")" && ensure_config_dir || return 1
   if [ "$API_URL" != "$DEFAULT_API_URL" ]; then
     api_xml="    <key>PINGER_API_URL</key>$NL    <string>$(xml_escape "$API_URL")</string>$NL"
   fi
@@ -704,6 +726,9 @@ ${api_xml}  </dict>
   </dict>
   <key>ThrottleInterval</key>
   <integer>60</integer>
+  <!-- umask 077 (decimal 63), so launchd creates pinger.log as 600. -->
+  <key>Umask</key>
+  <integer>63</integer>
   <key>StandardOutPath</key>
   <string>$(xml_escape "$LOG_FILE")</string>
   <key>StandardErrorPath</key>
@@ -711,12 +736,12 @@ ${api_xml}  </dict>
 </dict>
 </plist>
 EOF
-  [ $? -eq 0 ] && mv -f "$tmp" "$PLIST_PATH"
+  [ $? -eq 0 ] && chmod 644 "$tmp" && mv -f "$tmp" "$PLIST_PATH"
 }
 
 write_unit() {
   local tmp api_line=""
-  mkdir -p "$(dirname "$UNIT_PATH")" "$CONFIG_DIR" || return 1
+  mkdir -p "$(dirname "$UNIT_PATH")" && ensure_config_dir || return 1
   if [ "$API_URL" != "$DEFAULT_API_URL" ]; then
     api_line="Environment=$(systemd_quote "PINGER_API_URL=$API_URL")$NL"
   fi
@@ -734,11 +759,12 @@ ${api_line}# Restart only after a crash. The daemon exits 0 when stopped. While 
 # stays up without pinging, only to show the removed-device notification.
 Restart=on-failure
 RestartSec=60
+UMask=0077
 
 [Install]
 WantedBy=default.target
 EOF
-  [ $? -eq 0 ] && mv -f "$tmp" "$UNIT_PATH"
+  [ $? -eq 0 ] && chmod 644 "$tmp" && mv -f "$tmp" "$UNIT_PATH"
 }
 
 service_start() {
@@ -775,7 +801,7 @@ service_start() {
       fi
       ;;
     background)
-      mkdir -p "$CONFIG_DIR" || return 1
+      ensure_config_dir || return 1
       if command -v nohup >/dev/null 2>&1; then
         nohup "$BASH_BIN" "$SELF" daemon </dev/null >>"$LOG_FILE" 2>&1 &
       else
@@ -883,7 +909,7 @@ remove_pid_file() {
 
 claim_pid_file() {
   local pid i=0
-  mkdir -p "$CONFIG_DIR" || return 1
+  ensure_config_dir || return 1
   pid=$(cat "$PID_FILE" 2>/dev/null)
   if is_uint "$pid" && [ "$pid" != "$$" ]; then
     # A previous instance may still be shutting down during a restart.

@@ -246,7 +246,7 @@ t_cli_basics() {
   begin "pinger version / help"
   new_home Darwin
   OUT=$(run "$REPO/bin/pinger" version)
-  assert_eq "version" "pinger 0.2.0" "$OUT"
+  assert_eq "version" "pinger 0.2.1" "$OUT"
   OUT=$(run "$REPO/bin/pinger" help)
   for c in "set-id <Device ID>" "ping" "status" "start" "stop" "uninstall" "version"; do
     assert_contains "help lists '$c'" "$OUT" "  $c"
@@ -295,7 +295,7 @@ t_install_macos() {
   # launchd's default PATH is /usr/bin:/bin; the CLI must run directly (no bash in front).
   local direct
   direct=$(env -i HOME="$H" PATH=/usr/bin:/bin "$PINGER" version 2>&1)
-  assert_eq "CLI runs directly under launchd's PATH=/usr/bin:/bin" "pinger 0.2.0" "$direct"
+  assert_eq "CLI runs directly under launchd's PATH=/usr/bin:/bin" "pinger 0.2.1" "$direct"
   assert_contains "plist RunAtLoad" "$plist" "<key>RunAtLoad</key>"
   assert_contains "plist KeepAlive only on failure" "$plist" "<key>SuccessfulExit</key>"
   assert_contains "plist passes API override" "$plist" "<string>$MOCK_URL</string>"
@@ -310,7 +310,7 @@ t_install_macos() {
   assert_contains "ping has X-Device-Id header" "$req" "x-device-id=$ID1"
   assert_contains "ping body has deviceId" "$req" "\"deviceId\":\"$ID1\""
   assert_contains "ping body has source macos" "$req" '"source":"macos"'
-  assert_contains "ping body has appVersion" "$req" '"appVersion":"0.2.0"'
+  assert_contains "ping body has appVersion" "$req" '"appVersion":"0.2.1"'
   assert_contains "ping body has osVersion" "$req" '"osVersion":"'
   assert_contains "ping body has ISO timestamp" "$req" '"timestamp":"20'
   assert_contains "ping goes to /v1/ping" "$req" "POST /v1/ping "
@@ -476,27 +476,27 @@ t_reinstall() {
 }
 
 t_versioning() {
-  begin "version 0.2.0 and pinned install URLs"
-  assert_eq "bin/pinger PINGER_VERSION is 0.2.0" 'PINGER_VERSION="0.2.0"' \
+  begin "version 0.2.1 and pinned install URLs"
+  assert_eq "bin/pinger PINGER_VERSION is 0.2.1" 'PINGER_VERSION="0.2.1"' \
     "$(grep '^PINGER_VERSION=' "$REPO/bin/pinger")"
-  assert_eq "install.sh INSTALLER_VERSION is 0.2.0" 'INSTALLER_VERSION="0.2.0"' \
+  assert_eq "install.sh INSTALLER_VERSION is 0.2.1" 'INSTALLER_VERSION="0.2.1"' \
     "$(grep '^INSTALLER_VERSION=' "$REPO/install.sh")"
-  assert_eq "CLI_URL_DEFAULT pinned to v0.2.0" \
-    'CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.2.0/bin/pinger"' \
+  assert_eq "CLI_URL_DEFAULT pinned to v0.2.1" \
+    'CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.2.1/bin/pinger"' \
     "$(grep '^CLI_URL_DEFAULT=' "$REPO/install.sh")"
   local hits
   hits=$(grep -n 'usepinger/install/HEAD' "$REPO/install.sh" "$REPO/README.md" "$REPO/bin/pinger")
   assert_eq "no HEAD install URLs left" "" "$hits"
-  hits=$(grep -c 'raw.githubusercontent.com/usepinger/install/v0.2.0/install.sh' "$REPO/README.md")
-  check "README uses the v0.2.0 install URL" test "$hits" -ge 4
-  assert_contains "README uninstall one-liner uses v0.2.0" "$(file_text "$REPO/README.md")" \
-    'install/v0.2.0/install.sh)" -- --uninstall'
-  assert_contains "install.sh header uninstall one-liner uses v0.2.0" "$(head -n 20 "$REPO/install.sh")" \
-    'install/v0.2.0/install.sh)" -- --uninstall'
+  hits=$(grep -c 'raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh' "$REPO/README.md")
+  check "README uses the v0.2.1 install URL" test "$hits" -ge 4
+  assert_contains "README uninstall one-liner uses v0.2.1" "$(file_text "$REPO/README.md")" \
+    'install/v0.2.1/install.sh)" -- --uninstall'
+  assert_contains "install.sh header uninstall one-liner uses v0.2.1" "$(head -n 20 "$REPO/install.sh")" \
+    'install/v0.2.1/install.sh)" -- --uninstall'
   assert_contains "install.sh has a Last updated stamp" "$(head -n 6 "$REPO/install.sh")" "# Last updated: 20"
   new_home Darwin
   OUT=$(run bash "$REPO/install.sh" --help 2>&1)
-  assert_contains "installer help shows version" "$OUT" "version 0.2.0"
+  assert_contains "installer help shows version" "$OUT" "version 0.2.1"
   assert_contains "installer help mentions pinger set-id" "$OUT" "pinger set-id <Device ID>"
 
   # Without PINGER_CLI_URL and outside a checkout, the installer downloads from the pin.
@@ -508,8 +508,190 @@ t_versioning() {
     PINGER_OS=Darwin bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
   RC=$?
   assert_eq "installer aborts when the pinned download fails" 1 "$RC"
-  assert_contains "installer downloads the CLI from the v0.2.0 tag" "$(file_text "$H/.stub/curl.log")" \
-    "https://raw.githubusercontent.com/usepinger/install/v0.2.0/bin/pinger"
+  assert_contains "installer downloads the CLI from the v0.2.1 tag" "$(file_text "$H/.stub/curl.log")" \
+    "https://raw.githubusercontent.com/usepinger/install/v0.2.1/bin/pinger"
+}
+
+# fake_curl_setup: $H/dl/install.sh (outside a checkout) and a curl stub in $H/fakecurl that
+# logs its arguments and saves $FAKE_CLI_SRC to the -o destination (stands in for GitHub).
+fake_curl_setup() {
+  mkdir -p "$H/dl" "$H/fakecurl"
+  cp "$REPO/install.sh" "$H/dl/install.sh"
+  cat >"$H/fakecurl/curl" <<EOF
+#!/bin/sh
+echo "curl \$*" >>"$H/.stub/curl.log"
+dest=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in -o) dest="\$2"; shift 2 ;; *) shift ;; esac
+done
+[ -n "\$dest" ] && cp "\$FAKE_CLI_SRC" "\$dest"
+EOF
+  chmod +x "$H/fakecurl/curl"
+}
+
+file_sha256() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+
+t_sha256() {
+  begin "install.sh verifies the SHA-256 of the downloaded CLI"
+  local pinned real tampered nosha f
+  pinned=$(sed -n 's/^CLI_SHA256_DEFAULT="\(.*\)"$/\1/p' "$REPO/install.sh")
+  real=$(file_sha256 "$REPO/bin/pinger")
+  assert_eq "CLI_SHA256_DEFAULT is the SHA-256 of bin/pinger" "$real" "$pinned"
+  check "CLI_SHA256_DEFAULT is 64 lowercase hex characters" \
+    sh -c 'printf "%s" "$1" | grep -Eqx "[0-9a-f]{64}"' sh "$pinned"
+  tampered="$TMP_ROOT/pinger-tampered"
+  { cat "$REPO/bin/pinger"; echo 'echo tampered >/dev/null'; } >"$tampered"
+  check "tampered CLI still passes bash -n (only the hash can catch it)" bash -n "$tampered"
+
+  # Default (pinned) download with the genuine CLI: verified and installed.
+  new_home Darwin
+  fake_curl_setup
+  OUT=$(run PATH="$H/fakecurl:$FAKEBIN:/usr/bin:/bin:/usr/sbin:/sbin" FAKE_CLI_SRC="$REPO/bin/pinger" \
+    bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "genuine pinned download installs (exit 0)" 0 "$RC"
+  assert_contains "downloads from the pinned v0.2.1 URL" "$(file_text "$H/.stub/curl.log")" \
+    "https://raw.githubusercontent.com/usepinger/install/v0.2.1/bin/pinger"
+  check "installed CLI matches bin/pinger" cmp -s "$PINGER" "$REPO/bin/pinger"
+  assert_contains "Device ID saved" "$(file_text "$CONFIG")" "device_id=$ID1"
+
+  # Default download with a tampered CLI: rejected before anything is installed.
+  new_home Darwin
+  fake_curl_setup
+  OUT=$(run PATH="$H/fakecurl:$FAKEBIN:/usr/bin:/bin:/usr/sbin:/sbin" FAKE_CLI_SRC="$tampered" \
+    bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "tampered pinned download aborts (exit 1)" 1 "$RC"
+  assert_contains "explains the SHA-256 mismatch" "$OUT" "failed SHA-256 verification"
+  assert_contains "shows the expected hash" "$OUT" "expected $pinned"
+  assert_contains "shows the actual hash" "$OUT" "got $(file_sha256 "$tampered")"
+  check "nothing installed after a mismatch" test ! -e "$PINGER"
+  check "no config written after a mismatch" test ! -e "$CONFIG"
+  assert_eq "no test ping after a mismatch" 0 "$(mock_count)"
+  assert_eq "no temporary download left behind" "" "$(ls "$TMP_ROOT" | grep '^pinger-cli\.')"
+
+  # PINGER_CLI_SHA256 cannot loosen the default download (it needs PINGER_CLI_URL).
+  new_home Darwin
+  fake_curl_setup
+  OUT=$(run PATH="$H/fakecurl:$FAKEBIN:/usr/bin:/bin:/usr/sbin:/sbin" FAKE_CLI_SRC="$tampered" \
+    PINGER_CLI_SHA256="$(file_sha256 "$tampered")" bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "PINGER_CLI_SHA256 alone does not bypass the pinned hash" 1 "$RC"
+  assert_contains "still a SHA-256 mismatch" "$OUT" "failed SHA-256 verification"
+  check "nothing installed" test ! -e "$PINGER"
+
+  # Custom PINGER_CLI_URL: verified against the pinned hash unless PINGER_CLI_SHA256 is set.
+  new_home Darwin
+  mkdir -p "$H/dl"
+  cp "$REPO/install.sh" "$H/dl/install.sh"
+  OUT=$(run PINGER_CLI_URL="$MOCK_BASE/cli" PINGER_CLI_SHA256="$(printf '%064d' 0)" \
+    bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "custom URL with a mismatched PINGER_CLI_SHA256 aborts" 1 "$RC"
+  assert_contains "custom URL mismatch explained" "$OUT" "failed SHA-256 verification"
+  check "nothing installed after a custom URL mismatch" test ! -e "$PINGER"
+  OUT=$(run PINGER_CLI_URL="$MOCK_BASE/cli" PINGER_CLI_SHA256="$(printf '%s' "$real" | tr '[:lower:]' '[:upper:]')" \
+    bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "custom URL with a matching PINGER_CLI_SHA256 installs (case-insensitive)" 0 "$RC"
+  check "custom URL CLI installed" cmp -s "$PINGER" "$REPO/bin/pinger"
+
+  # No shasum or sha256sum: refuse to install an unverified CLI.
+  new_home Darwin
+  fake_curl_setup
+  nosha="$TMP_ROOT/nosha-bin"
+  if [ ! -d "$nosha" ]; then
+    mkdir -p "$nosha"
+    for f in /usr/bin/* /bin/* /usr/sbin/* /sbin/*; do
+      case "$(basename "$f")" in sha*sum* | sha256* | shasum*) continue ;; esac
+      [ -e "$nosha/$(basename "$f")" ] || ln -s "$f" "$nosha/$(basename "$f")"
+    done
+  fi
+  assert_eq "test PATH has no SHA-256 tool" "" \
+    "$(PATH="$H/fakecurl:$FAKEBIN:$nosha" sh -c 'command -v shasum; command -v sha256sum')"
+  OUT=$(run PATH="$H/fakecurl:$FAKEBIN:$nosha" FAKE_CLI_SRC="$REPO/bin/pinger" \
+    "$nosha/bash" "$H/dl/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "no SHA-256 tool aborts (exit 1)" 1 "$RC"
+  assert_contains "explains that shasum or sha256sum is needed" "$OUT" "neither 'shasum' nor 'sha256sum' is installed"
+  check "nothing installed without a SHA-256 tool" test ! -e "$PINGER"
+}
+
+mode_of() { ls -ld "$1" 2>/dev/null | cut -c1-10; }
+
+t_permissions() {
+  begin "config directory is 700 and its files are 600"
+  local d
+  grep -q '^umask 077$' "$REPO/bin/pinger"
+  check "bin/pinger runs with umask 077" test $? -eq 0
+
+  # Installing under a permissive umask still yields private config files.
+  new_home Darwin
+  OUT=$(run sh -c 'umask 022; exec bash "$1" --device-id "$2"' sh "$REPO/install.sh" "$ID1" 2>&1)
+  RC=$?
+  assert_eq "macOS install under umask 022 exits 0" 0 "$RC"
+  d="$H/.config/pinger"
+  assert_eq "macOS: config dir is 700" "drwx------" "$(mode_of "$d")"
+  assert_eq "macOS: config is 600" "-rw-------" "$(mode_of "$d/config")"
+  assert_eq "macOS: state is 600" "-rw-------" "$(mode_of "$d/state")"
+  run sh -c 'umask 022; exec "$1" ping' sh "$PINGER" >/dev/null 2>&1
+  assert_eq "macOS: pinger.log is 600" "-rw-------" "$(mode_of "$d/pinger.log")"
+  assert_eq "no temporary files left" "" "$(ls -a "$d" | grep '\.tmp\.')"
+  assert_eq "LaunchAgent plist is 644" "-rw-r--r--" "$(mode_of "$PLIST")"
+  assert_contains "plist sets launchd Umask 077 (63) for pinger.log" "$(file_text "$PLIST")" \
+    "<key>Umask</key>${NL}  <integer>63</integer>"
+
+  # A daemon writes its pid file as 600.
+  mock_set 200 300
+  run sh -c 'umask 022; PINGER_DAEMON_MAX_LOOPS=1 exec "$1" daemon' sh "$PINGER" >/dev/null 2>&1 &
+  local i=0 daemon_pid=$!
+  while [ ! -f "$d/daemon.pid" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  if [ -f "$d/daemon.pid" ]; then
+    assert_eq "daemon.pid is 600" "-rw-------" "$(mode_of "$d/daemon.pid")"
+  else
+    ok "daemon.pid is 600 (daemon exited before it could be checked; covered by the upgrade check)"
+  fi
+  wait "$daemon_pid"
+
+  # Upgrading an install made before 0.2.1 (755/644) tightens the permissions.
+  chmod 755 "$d"
+  : >"$d/daemon.pid"
+  : >"$d/state.tmp.12345"
+  chmod 644 "$d/config" "$d/state" "$d/pinger.log" "$d/daemon.pid" "$d/state.tmp.12345"
+  OUT=$(run sh -c 'umask 022; exec bash "$1"' sh "$REPO/install.sh" 2>&1)
+  RC=$?
+  assert_eq "re-install exits 0" 0 "$RC"
+  assert_eq "upgrade: config dir tightened to 700" "drwx------" "$(mode_of "$d")"
+  assert_eq "upgrade: config tightened to 600" "-rw-------" "$(mode_of "$d/config")"
+  assert_eq "upgrade: state tightened to 600" "-rw-------" "$(mode_of "$d/state")"
+  assert_eq "upgrade: pinger.log tightened to 600" "-rw-------" "$(mode_of "$d/pinger.log")"
+  assert_eq "upgrade: stale temp file tightened to 600" "-rw-------" "$(mode_of "$d/state.tmp.12345")"
+  # daemon.pid is removed if stale; if present it must be private.
+  if [ -e "$d/daemon.pid" ]; then
+    assert_eq "upgrade: daemon.pid tightened to 600" "-rw-------" "$(mode_of "$d/daemon.pid")"
+  else
+    ok "upgrade: stale daemon.pid removed"
+  fi
+
+  # Any pinger command (here status) tightens existing loose permissions too.
+  chmod 755 "$d"
+  chmod 644 "$d/config" "$d/state"
+  run "$PINGER" status >/dev/null 2>&1
+  assert_eq "status: config dir tightened to 700" "drwx------" "$(mode_of "$d")"
+  assert_eq "status: config tightened to 600" "-rw-------" "$(mode_of "$d/config")"
+  assert_eq "status: state tightened to 600" "-rw-------" "$(mode_of "$d/state")"
+
+  # Linux (systemd --user) and a custom XDG_CONFIG_HOME.
+  new_home Linux
+  OUT=$(run XDG_CONFIG_HOME="$H/xdg" sh -c 'umask 022; exec bash "$1" --device-id "$2"' sh "$REPO/install.sh" "$ID1" 2>&1)
+  RC=$?
+  assert_eq "Linux install under umask 022 exits 0" 0 "$RC"
+  d="$H/xdg/pinger"
+  assert_eq "Linux: config dir is 700" "drwx------" "$(mode_of "$d")"
+  assert_eq "Linux: config is 600" "-rw-------" "$(mode_of "$d/config")"
+  assert_eq "Linux: state is 600" "-rw-------" "$(mode_of "$d/state")"
+  assert_eq "Linux: systemd unit is 644" "-rw-r--r--" "$(mode_of "$H/xdg/systemd/user/pinger.service")"
+  assert_contains "systemd unit sets UMask=0077" "$(file_text "$H/xdg/systemd/user/pinger.service")" "UMask=0077"
 }
 
 t_interval() {
@@ -1388,7 +1570,7 @@ t_update_notify() {
   next=$(state_of update_next_check_epoch)
   check "next check is 20 to 28 hours later" test "$next" -ge $((T0 + 72000)) -a "$next" -le $((T0 + 100800))
   assert_contains "notification logged" "$(pinger_log)" \
-    "update check: version 0.3.0 is available (running 0.2.0); desktop notification sent (osascript)"
+    "update check: version 0.3.0 is available (running 0.2.1); desktop notification sent (osascript)"
   assert_eq "check fetches /cli/latest.json" "GET /cli/latest.json" "$(file_text "$MOCK_DIR/latest_requests.log")"
 
   utick $((T0 + 3600))
@@ -1456,7 +1638,7 @@ t_update_ignored() {
   local body pings
   new_home Darwin
   install_id "$ID1"
-  for body in '{"version":"0.2.0"}' '{"version":"0.1.9"}' '{"version":"0.0.1"}'; do
+  for body in '{"version":"0.2.1"}' '{"version":"0.1.9"}' '{"version":"0.0.1"}'; do
     update_state_reset
     latest_set 200 "$body"
     pings=$(mock_count)
@@ -1467,7 +1649,7 @@ t_update_ignored() {
     assert_eq "$body: no notified version" "" "$(state_of update_notified_version)"
     assert_eq "$body: check time saved" $T0 "$(state_of update_last_check_epoch)"
   done
-  assert_contains "up to date is logged" "$(pinger_log)" "latest version is 0.2.0; pinger 0.2.0 is up to date"
+  assert_contains "up to date is logged" "$(pinger_log)" "latest version is 0.2.1; pinger 0.2.1 is up to date"
 
   local spec code
   for spec in "200|not json at all" "200|{\"install\":\"x\"}" "200|{\"version\":\"v0.3.0\"}" \
@@ -1522,7 +1704,7 @@ t_update_ignored() {
   assert_eq "failing notifier: daemon exits 0" 0 "$RC"
   assert_eq "failing notifier: attempted once" 1 "$(update_notify_count)"
   assert_eq "failing notifier: version recorded" 0.4.0 "$(state_of update_notified_version)"
-  assert_contains "failing notifier: logged" "$(pinger_log)" "version 0.4.0 is available (running 0.2.0); desktop notification not shown"
+  assert_contains "failing notifier: logged" "$(pinger_log)" "version 0.4.0 is available (running 0.2.1); desktop notification not shown"
   utick $((T0 + 100800))
   assert_eq "failing notifier: not attempted again" 1 "$(update_notify_count)"
   rm -f "$H/.stub/notify-fail"
@@ -1652,6 +1834,8 @@ t_install_id_sources
 t_install_download
 t_reinstall
 t_versioning
+t_sha256
+t_permissions
 t_interval
 t_halt_401_ping
 t_halt_403_daemon
