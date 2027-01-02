@@ -131,6 +131,32 @@ the interval for the device on the dashboard, not in the CLI.
 Network errors, timeouts and server errors (5xx, 429) never stop pinging; pinger just tries
 again after the current interval.
 
+### Pointing a test client at a different ping host
+
+By default the Pinger client sends pings to `https://ping.usepinger.com/v1/ping`. On a test
+machine you can send them to another host, such as staging, without changing that default
+anywhere else:
+
+```bash
+# Persisted: the background service reads it on every run.
+echo 'ping_url=https://ping-staging.usepinger.com/v1/ping' >> ~/.config/pinger/config
+pinger start          # or: pinger ping, to send one now
+pinger status         # Ping URL:       https://ping-staging.usepinger.com/v1/ping (override: ...)
+
+# One command only (wins over the config file):
+PINGER_PING_URL=https://ping-staging.usepinger.com/v1/ping pinger ping
+```
+
+- Priority: `PINGER_PING_URL`, then `ping_url=` (or `PING_URL=`) in `~/.config/pinger/config`,
+  then the default.
+- The URL must start with `https://`. `http://localhost` and `http://127.0.0.1` are also
+  allowed for local development. Pinger refuses to ping with any other value and `pinger status`
+  shows it as `INVALID`.
+- `pinger status` always shows the active ping URL and where it came from.
+- `pinger set-id` keeps the `ping_url` line. Running the installer with `PINGER_PING_URL` set
+  also copies it into the launchd agent or systemd unit.
+- To go back to production, delete the `ping_url` line and run `pinger start`.
+
 ## Recovering after a rejected Device ID (401/403)
 
 If the server answers **401** or **403** (for example, the device was deleted or its Device ID
@@ -208,7 +234,7 @@ the installed version, it shows one desktop notification for that version:
 | Path | Contents |
 | --- | --- |
 | `~/.local/bin/pinger` | The CLI. |
-| `~/.config/pinger/config` | `device_id=<Device ID>` (plain text). |
+| `~/.config/pinger/config` | `device_id=<Device ID>` (plain text) and, on a test machine, an optional `ping_url=<URL>`. |
 | `~/.config/pinger/install-id` | This computer's install ID, sent as `installId` with every ping. |
 | `~/.config/pinger/state` | Running/stopped/halted state, halt reason, last ping result, the server-driven ping interval, the removed-device notification schedule and the new-version check. |
 | `~/.config/pinger/pinger.log` | Service log (kept small automatically). |
@@ -233,7 +259,7 @@ new-version notification (with a mocked clock, a mock `latest.json` and stub
 `osascript`/`notify-send`, so no real notification is shown and the real website is never
 contacted).
 
-Environment variables for testing: `PINGER_API_URL` (API endpoint), `PINGER_CLI_URL` (where
+Environment variables for testing: `PINGER_PING_URL` (ping URL; see above), `PINGER_API_URL` (older name for the same thing, used by the tests), `PINGER_CLI_URL` (where
 `install.sh` downloads the CLI), `PINGER_LATEST_URL` (where the Pinger client checks for a new
 version), `PINGER_SKIP_SERVICE=1` (no background service),
 `PINGER_NO_MODIFY_PATH=1` (no shell startup file changes).

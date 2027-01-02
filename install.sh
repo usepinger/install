@@ -2,7 +2,7 @@
 #
 # Pinger installer for macOS and Linux (https://usepinger.com).
 #
-# Last updated: 2027-01-02 00:29 CST
+# Last updated: 2027-01-02 09:59 CST
 #
 #   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.2/install.sh)"
 #
@@ -27,7 +27,7 @@ INSTALLER_VERSION="0.2.2"
 # Pinned to the release tag matching INSTALLER_VERSION, so the CLI version matches the installer.
 CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.2.2/bin/pinger"
 # SHA-256 of bin/pinger at that tag. A downloaded CLI must match it exactly.
-CLI_SHA256_DEFAULT="326207667c12be397e845cb75d13ae9edcc8a3291a5e5faf05cf0034ba253b1a"
+CLI_SHA256_DEFAULT="97d2505ad7126f461da023de692285a5ab90b15847b08504e92ed7cecbb5a1b5"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 NL='
 '
