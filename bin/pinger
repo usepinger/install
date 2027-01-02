@@ -15,7 +15,7 @@
 # Everything below is wrapped in functions and started from the last line, so
 # the file can be replaced or removed while a copy of it is running.
 
-PINGER_VERSION="0.2.1"
+PINGER_VERSION="0.2.2"
 DEFAULT_API_URL="https://ping.usepinger.com/v1/ping"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 LAUNCHD_LABEL="com.usepinger.pinger"
@@ -38,7 +38,7 @@ NL='
 '
 
 # Files pinger creates are private to the user: the config directory is 700 and
-# config, state, pinger.log, daemon.pid and temporary files are 600. The launchd
+# config, install-id, state, pinger.log, daemon.pid and temporary files are 600. The launchd
 # plist and systemd unit are made 644 explicitly.
 umask 077
 export LC_ALL=C
@@ -78,6 +78,7 @@ init() {
   STATE_FILE="$CONFIG_DIR/state"
   PID_FILE="$CONFIG_DIR/daemon.pid"
   LOG_FILE="$CONFIG_DIR/pinger.log"
+  INSTALL_ID_FILE="$CONFIG_DIR/install-id"
   INSTALLED_BIN="$HOME/.local/bin/pinger"
   PLIST_PATH="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
   UNIT_PATH="$xdg/systemd/user/$SYSTEMD_UNIT"
@@ -115,7 +116,7 @@ secure_config_dir() {
   local f
   [ -d "$CONFIG_DIR" ] || return 0
   chmod 700 "$CONFIG_DIR" 2>/dev/null
-  for f in "$CONFIG_FILE" "$STATE_FILE" "$PID_FILE" "$LOG_FILE" "$CONFIG_DIR"/*.tmp.*; do
+  for f in "$CONFIG_FILE" "$INSTALL_ID_FILE" "$STATE_FILE" "$PID_FILE" "$LOG_FILE" "$CONFIG_DIR"/*.tmp.*; do
     [ -f "$f" ] && chmod 600 "$f" 2>/dev/null
   done
   return 0
@@ -218,6 +219,71 @@ require_device_id() {
 }
 
 # ---------------------------------------------------------------------------
+# Install ID (stable per-machine identifier sent with every ping)
+# ---------------------------------------------------------------------------
+
+# An install ID is 8 to 128 characters of letters, digits, '-' and '_'.
+valid_install_id() {
+  case "$1" in '' | *[!A-Za-z0-9_-]*) return 1 ;; esac
+  [ "${#1}" -ge 8 ] && [ "${#1}" -le 128 ]
+}
+
+# Prints the saved install ID, or nothing if none is saved or it is invalid.
+read_install_id() {
+  local v=""
+  [ -f "$INSTALL_ID_FILE" ] && v=$(head -n 1 "$INSTALL_ID_FILE" 2>/dev/null | tr -d '\r\n\t ')
+  valid_install_id "$v" && say "$v"
+}
+
+# Prints a new random lowercase UUID (version 4).
+new_install_id() {
+  local h=""
+  [ -r /dev/urandom ] && h=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+  if [ "${#h}" -ne 32 ] && command -v uuidgen >/dev/null 2>&1; then
+    h=$(uuidgen 2>/dev/null | tr -d -- '-\n' | tr '[:upper:]' '[:lower:]')
+  fi
+  case "$h" in *[!0-9a-f]*) h="" ;; esac
+  [ "${#h}" -eq 32 ] || return 1
+  # Set the version (4) and variant (10xx) bits.
+  h="${h:0:12}4${h:13:3}$(printf '%x' "$(( (0x${h:16:1} & 3) | 8 ))")${h:17:15}"
+  say "${h:0:8}-${h:8:4}-${h:12:4}-${h:16:4}-${h:20:12}"
+}
+
+# Prints the install ID, creating and saving it (600) on first use. Installs made
+# before install IDs existed get one on their next ping. The link makes creation
+# atomic, so a daemon and a manual ping racing each other agree on one ID.
+# Prints nothing if no ID can be saved, so an unstable ID is never sent.
+get_install_id() {
+  local id tmp
+  id=$(read_install_id)
+  if [ -n "$id" ]; then say "$id"; return 0; fi
+  # Something other than a regular file (e.g. a directory) is in the way.
+  if [ -e "$INSTALL_ID_FILE" ] && [ ! -f "$INSTALL_ID_FILE" ]; then return 1; fi
+  id=$(new_install_id) || return 1
+  ensure_config_dir || return 1
+  tmp="$INSTALL_ID_FILE.tmp.$$"
+  say "$id" >"$tmp" || { rm -f "$tmp"; return 1; }
+  if [ -f "$INSTALL_ID_FILE" ] && [ -z "$(read_install_id)" ]; then
+    # Replace an empty or corrupt file.
+    mv -f "$tmp" "$INSTALL_ID_FILE" || { rm -f "$tmp"; return 1; }
+  else
+    ln "$tmp" "$INSTALL_ID_FILE" 2>/dev/null
+    rm -f "$tmp"
+  fi
+  read_install_id
+}
+
+# Prints the machine's hostname: control characters and surrounding whitespace
+# removed, at most 256 characters. Prints nothing if it is unknown.
+machine_hostname() {
+  local h
+  h=$(hostname 2>/dev/null) || h=""
+  [ -n "$h" ] || h=$(uname -n 2>/dev/null)
+  printf '%s' "$h" | tr -d '\000-\037\177' |
+    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -c1-256
+}
+
+# ---------------------------------------------------------------------------
 # Ping
 # ---------------------------------------------------------------------------
 
@@ -235,8 +301,9 @@ os_version() {
   esac
 }
 
+# json_escape <text> [max chars, default 200]
 json_escape() {
-  printf '%s' "$1" | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | cut -c1-200
+  printf '%s' "$1" | tr -d '\000-\037' | cut -c1-"${2:-200}" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
 json_number() {
@@ -276,10 +343,19 @@ curl_error_text() {
 }
 
 # Sets PING_HTTP ("000" on network failure), PING_BODY and PING_CURL_RC.
+# The body always has deviceId; installId and hostname are added when known.
 send_ping() {
-  local device_id="$1" json resp
-  json=$(printf '{"deviceId":"%s","source":"%s","appVersion":"%s","osVersion":"%s","timestamp":"%s"}' \
-    "$device_id" "$SOURCE" "$(json_escape "$PINGER_VERSION")" "$(json_escape "$(os_version)")" "$(now_iso)")
+  local device_id="$1" json resp install_id host extra=""
+  install_id=$(get_install_id)
+  if [ -n "$install_id" ]; then
+    extra="$extra,\"installId\":\"$install_id\""
+  else
+    log "could not read or save the install ID in $INSTALL_ID_FILE; sending the ping without it"
+  fi
+  host=$(machine_hostname)
+  [ -n "$host" ] && extra="$extra,\"hostname\":\"$(json_escape "$host" 256)\""
+  json=$(printf '{"deviceId":"%s","source":"%s","appVersion":"%s","osVersion":"%s","timestamp":"%s"%s}' \
+    "$device_id" "$SOURCE" "$(json_escape "$PINGER_VERSION")" "$(json_escape "$(os_version)")" "$(now_iso)" "$extra")
   if ! command -v curl >/dev/null 2>&1; then
     PING_HTTP=000 PING_BODY="" PING_CURL_RC=127
     return
@@ -1162,6 +1238,7 @@ cmd_status() {
   fi
   say "Service:        $SERVICE_DESC"
   [ "$API_URL" != "$DEFAULT_API_URL" ] && say "Endpoint:       $API_URL (PINGER_API_URL)"
+  say "Install ID:     $(read_install_id || say "not created yet (created on the next ping)")"
   say "Config:         $CONFIG_FILE"
   say "State file:     $STATE_FILE"
   say "Log:            $LOG_FILE"
@@ -1198,7 +1275,7 @@ cmd_uninstall() {
     [ "$SERVICE_MODE" = systemd ] && systemctl --user daemon-reload >/dev/null 2>&1
   fi
 
-  rm -f "$CONFIG_FILE" "$STATE_FILE" "$PID_FILE" "$LOG_FILE" "$CONFIG_DIR"/*.tmp.* 2>/dev/null
+  rm -f "$CONFIG_FILE" "$INSTALL_ID_FILE" "$STATE_FILE" "$PID_FILE" "$LOG_FILE" "$CONFIG_DIR"/*.tmp.* 2>/dev/null
   if rmdir "$CONFIG_DIR" 2>/dev/null || [ ! -d "$CONFIG_DIR" ]; then
     say "Removed $CONFIG_DIR"
   else
