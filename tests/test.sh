@@ -1019,6 +1019,115 @@ t_status() {
   assert_contains "Linux running" "$OUT" "State:          running"
 }
 
+# run_noapi [VAR=value ...] command: like run, but without the tests' PINGER_API_URL.
+run_noapi() { run env -u PINGER_API_URL "$@"; }
+
+t_ping_url() {
+  begin "ping URL override (PINGER_PING_URL and ping_url in the config)"
+  local dead="http://127.0.0.1:1/v1/ping" staging="https://ping-staging.usepinger.com/v1/ping"
+  new_home Darwin
+  install_id "$ID1"
+  assert_eq "installer exits 0" 0 "$RC"
+
+  # Default (status only: the tests never contact the production server).
+  OUT=$(run_noapi "$PINGER" status 2>&1)
+  assert_contains "default ping URL shown in status" "$OUT" "Ping URL:       https://ping.usepinger.com/v1/ping (default)"
+
+  # PINGER_PING_URL environment override.
+  OUT=$(run_noapi PINGER_PING_URL="$staging" "$PINGER" status 2>&1)
+  assert_contains "status shows the PINGER_PING_URL override" "$OUT" \
+    "Ping URL:       $staging (override: environment variable PINGER_PING_URL)"
+  mock_reset
+  OUT=$(run PINGER_API_URL="$dead" PINGER_PING_URL="$MOCK_URL" "$PINGER" ping 2>&1)
+  assert_eq "ping with PINGER_PING_URL exits 0" 0 "$?"
+  assert_eq "PINGER_PING_URL wins over PINGER_API_URL" 1 "$(mock_count)"
+  assert_contains "ping prints the overridden URL" "$OUT" "Pinging $MOCK_URL"
+
+  # ping_url in the config file (used by the background service on a test machine).
+  printf 'ping_url=%s\n' "$MOCK_URL" >>"$CONFIG"
+  OUT=$(run_noapi "$PINGER" status 2>&1)
+  assert_contains "status shows the config override" "$OUT" \
+    "Ping URL:       $MOCK_URL (override: ping_url in $CONFIG)"
+  mock_reset
+  OUT=$(run_noapi "$PINGER" ping 2>&1)
+  assert_eq "ping with config ping_url exits 0" 0 "$?"
+  assert_eq "config ping_url is used" 1 "$(mock_count)"
+  mock_reset
+  state_put last_ping_epoch 0
+  run_noapi PINGER_DAEMON_MAX_LOOPS=1 "$PINGER" daemon >/dev/null 2>&1
+  assert_eq "daemon uses config ping_url" 1 "$(mock_count)"
+  assert_contains "daemon logs the config ping URL" "$(file_text "$H/.config/pinger/pinger.log")" "endpoint $MOCK_URL"
+
+  # set-id keeps the override; the agent does not copy a config override.
+  mock_reset
+  run_noapi "$PINGER" set-id "$ID2" >/dev/null 2>&1
+  assert_contains "set-id keeps ping_url" "$(file_text "$CONFIG")" "ping_url=$MOCK_URL"
+  assert_contains "set-id saves the new Device ID" "$(file_text "$CONFIG")" "device_id=$ID2"
+  assert_eq "set-id test ping went to the config ping_url" 1 "$(mock_count)"
+  assert_not_contains "plist does not copy a config override" "$(file_text "$PLIST")" "PINGER_PING_URL"
+  assert_not_contains "plist has no PINGER_API_URL for a config override" "$(file_text "$PLIST")" "PINGER_API_URL"
+
+  # PING_URL (upper case) is accepted too.
+  sed -e '/^ping_url=/d' "$CONFIG" >"$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+  printf 'PING_URL=%s\n' "$MOCK_URL" >>"$CONFIG"
+  mock_reset
+  run_noapi "$PINGER" ping >/dev/null 2>&1
+  assert_eq "config PING_URL is used" 1 "$(mock_count)"
+
+  # The environment wins over the config.
+  sed -e '/^PING_URL=/d' "$CONFIG" >"$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+  printf 'ping_url=%s\n' "$dead" >>"$CONFIG"
+  mock_reset
+  OUT=$(run_noapi PINGER_PING_URL="$MOCK_URL" "$PINGER" ping 2>&1)
+  assert_eq "env over config: ping exits 0" 0 "$?"
+  assert_eq "PINGER_PING_URL wins over config ping_url" 1 "$(mock_count)"
+  OUT=$(run_noapi PINGER_PING_URL="$staging" "$PINGER" status 2>&1)
+  assert_contains "status shows the env override over the config" "$OUT" "Ping URL:       $staging (override: environment variable PINGER_PING_URL)"
+
+  # Invalid overrides are rejected with a clear error and nothing is sent.
+  local bad
+  for bad in "http://example.com/v1/ping" "ping.usepinger.com" "ftp://ping.usepinger.com/v1/ping" "https://" "https://bad host/v1/ping"; do
+    mock_reset
+    OUT=$(run_noapi PINGER_PING_URL="$bad" "$PINGER" ping 2>&1)
+    RC=$?
+    assert_eq "invalid PINGER_PING_URL '$bad': exits 1" 1 "$RC"
+    assert_contains "invalid PINGER_PING_URL '$bad': clear error" "$OUT" "invalid ping URL '$bad' (from environment variable PINGER_PING_URL): it must start with https://"
+    assert_eq "invalid PINGER_PING_URL '$bad': nothing sent" 0 "$(mock_count)"
+  done
+  OUT=$(run_noapi PINGER_PING_URL="http://localhost:1/v1/ping" "$PINGER" status 2>&1)
+  assert_contains "http://localhost is allowed for local development" "$OUT" "Ping URL:       http://localhost:1/v1/ping (override"
+
+  sed -e '/^ping_url=/d' "$CONFIG" >"$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"
+  printf 'ping_url=http://ping-staging.usepinger.com/v1/ping\n' >>"$CONFIG"
+  mock_reset
+  OUT=$(run_noapi "$PINGER" ping 2>&1)
+  assert_eq "invalid config ping_url: ping exits 1" 1 "$?"
+  assert_contains "invalid config ping_url: clear error" "$OUT" "invalid ping URL 'http://ping-staging.usepinger.com/v1/ping' (from ping_url in $CONFIG)"
+  OUT=$(run_noapi "$PINGER" set-id "$ID1" 2>&1)
+  assert_eq "invalid config ping_url: set-id exits 1" 1 "$?"
+  OUT=$(run_noapi "$PINGER" start 2>&1)
+  assert_eq "invalid config ping_url: start exits 1" 1 "$?"
+  run_noapi PINGER_DAEMON_MAX_LOOPS=1 "$PINGER" daemon >/dev/null 2>&1
+  assert_eq "invalid config ping_url: daemon exits 1" 1 "$?"
+  assert_contains "invalid config ping_url: daemon logs why" "$(file_text "$H/.config/pinger/pinger.log")" "daemon not started: invalid ping URL"
+  assert_eq "invalid config ping_url: nothing sent" 0 "$(mock_count)"
+  OUT=$(run_noapi "$PINGER" status 2>&1)
+  assert_eq "invalid config ping_url: status still works" 0 "$?"
+  assert_contains "status flags the invalid ping URL" "$OUT" "Ping URL:       INVALID: http://ping-staging.usepinger.com/v1/ping"
+  OUT=$(run_noapi "$PINGER" stop 2>&1)
+  assert_eq "invalid config ping_url: stop still works" 0 "$?"
+
+  # install.sh with PINGER_PING_URL passes it to the background service.
+  new_home Linux
+  OUT=$(run_noapi PINGER_PING_URL="$MOCK_URL" bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  assert_eq "install with PINGER_PING_URL exits 0" 0 "$?"
+  assert_eq "install test ping went to PINGER_PING_URL" 1 "$(mock_count)"
+  assert_contains "unit passes PINGER_PING_URL" "$(file_text "$UNIT")" "PINGER_PING_URL=$MOCK_URL"
+  new_home Darwin
+  OUT=$(run_noapi PINGER_PING_URL="$MOCK_URL" bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  assert_contains "plist passes PINGER_PING_URL" "$(file_text "$PLIST")" "<key>PINGER_PING_URL</key>"
+}
+
 t_transient() {
   begin "network errors, 500 and 429 do not halt"
   new_home Darwin
@@ -1502,7 +1611,7 @@ t_orphan_classification() {
   assert_eq "network error: not halted" active "$(state_of state)"
   assert_eq "network error: no notification" 0 "$(notify_count)"
   state_put last_ping_epoch 0
-  tick $T0 PINGER_API_URL=http://nonexistent.invalid/v1/ping
+  tick $T0 PINGER_API_URL=https://nonexistent.invalid/v1/ping
   assert_eq "DNS failure: no notification" 0 "$(notify_count)"
   assert_eq "network errors: no schedule state" "" "$(state_of orphan_first_seen_epoch)$(state_of orphan_notify_count)"
 
@@ -1942,6 +2051,7 @@ t_halt_403_daemon
 t_halt_linux
 t_set_id
 t_status
+t_ping_url
 t_transient
 t_stop_start
 t_uninstall

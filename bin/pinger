@@ -3,7 +3,8 @@
 # pinger: lightweight heartbeat client for Pinger (https://usepinger.com).
 #
 # Sends POST https://ping.usepinger.com/v1/ping on the interval chosen by the
-# server. If the server rejects the Device ID (HTTP 401 or 403), all scheduled
+# server (test machines can override it with PINGER_PING_URL or ping_url= in
+# the config file). If the server rejects the Device ID (HTTP 401 or 403), all scheduled
 # pings halt until the user runs `pinger set-id <Device ID>`. While halted, the
 # daemon stays up without pinging and shows a desktop notification on a schedule
 # (first rejection, +1 hour, then daily) saying the device was removed.
@@ -82,7 +83,7 @@ init() {
   INSTALLED_BIN="$HOME/.local/bin/pinger"
   PLIST_PATH="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
   UNIT_PATH="$xdg/systemd/user/$SYSTEMD_UNIT"
-  API_URL="${PINGER_API_URL:-$DEFAULT_API_URL}"
+  resolve_ping_url
   # PINGER_LATEST_URL overrides the release check URL (tests only).
   LATEST_URL="${PINGER_LATEST_URL:-$DEFAULT_LATEST_URL}"
   SERVICE_MODE=""
@@ -92,6 +93,62 @@ init() {
   [ -x "$BASH_BIN" ] || BASH_BIN="${BASH:-bash}"
   resolve_self
   secure_config_dir
+}
+
+# Picks the ping URL. Highest priority first: PINGER_PING_URL, PINGER_API_URL (older
+# name, used by the tests), ping_url= (or PING_URL=) in the config file, the default.
+# Sets API_URL, API_URL_SOURCE and, for an invalid override, API_URL_ERROR.
+resolve_ping_url() {
+  local cfg
+  API_URL_ERROR=""
+  if [ -n "${PINGER_PING_URL:-}" ]; then
+    API_URL="$PINGER_PING_URL" API_URL_SOURCE=PINGER_PING_URL
+  elif [ -n "${PINGER_API_URL:-}" ]; then
+    API_URL="$PINGER_API_URL" API_URL_SOURCE=PINGER_API_URL
+  else
+    cfg=$(config_ping_url)
+    if [ -n "$cfg" ]; then
+      API_URL="$cfg" API_URL_SOURCE=config
+    else
+      API_URL="$DEFAULT_API_URL" API_URL_SOURCE=default
+    fi
+  fi
+  valid_ping_url "$API_URL" ||
+    API_URL_ERROR="invalid ping URL '$API_URL' (from $(ping_url_source_text)): it must start with https:// (or http://localhost or http://127.0.0.1 for local development) and contain no spaces or quotes"
+}
+
+# The ping URL saved in the config file (ping_url= or PING_URL=), without surrounding whitespace.
+config_ping_url() {
+  [ -f "$CONFIG_FILE" ] || return 0
+  sed -n -e 's/^[[:space:]]*ping_url=//p' -e 's/^[[:space:]]*PING_URL=//p' "$CONFIG_FILE" |
+    tail -n 1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr -d '\r'
+}
+
+# https://<host>[...], or http://localhost / http://127.0.0.1 with an optional port and path.
+valid_ping_url() {
+  case "$1" in
+    *[[:space:]\"\'\\\<\>\`]* | *[[:cntrl:]]*) return 1 ;;
+  esac
+  case "$1" in
+    https://[!/:?#]*) return 0 ;;
+    http://localhost | http://localhost[:/]* | http://127.0.0.1 | http://127.0.0.1[:/]*) return 0 ;;
+  esac
+  return 1
+}
+
+ping_url_source_text() {
+  case "$API_URL_SOURCE" in
+    PINGER_PING_URL | PINGER_API_URL) say "environment variable $API_URL_SOURCE" ;;
+    config) say "ping_url in $CONFIG_FILE" ;;
+    *) say "default" ;;
+  esac
+}
+
+# Stops a command that would contact the server when the ping URL override is invalid.
+require_ping_url() {
+  [ -z "$API_URL_ERROR" ] && return 0
+  err "$API_URL_ERROR"
+  exit 1
 }
 
 resolve_self() {
@@ -206,6 +263,9 @@ save_device_id() {
     say "# Pinger configuration (https://usepinger.com)."
     say "# The Device ID is not a secret. Change it with: pinger set-id <Device ID>"
     say "device_id=$1"
+    # Keep a saved ping URL override (test machines).
+    [ -f "$CONFIG_FILE" ] && grep -E '^[[:space:]]*(ping_url|PING_URL)=' "$CONFIG_FILE"
+    true
   } >"$tmp" && mv -f "$tmp" "$CONFIG_FILE"
 }
 
@@ -768,8 +828,9 @@ systemd_quote() {
 write_plist() {
   local tmp api_xml=""
   mkdir -p "$(dirname "$PLIST_PATH")" && ensure_config_dir || return 1
-  if [ "$API_URL" != "$DEFAULT_API_URL" ]; then
-    api_xml="    <key>PINGER_API_URL</key>$NL    <string>$(xml_escape "$API_URL")</string>$NL"
+  # Only an environment override is copied into the agent; the daemon reads ping_url from the config itself.
+  if [ "$API_URL_SOURCE" = PINGER_PING_URL ] || [ "$API_URL_SOURCE" = PINGER_API_URL ]; then
+    api_xml="    <key>$API_URL_SOURCE</key>$NL    <string>$(xml_escape "$API_URL")</string>$NL"
   fi
   tmp="$PLIST_PATH.tmp.$$"
   # launchd runs $SELF directly (its "#!/usr/bin/env bash" shebang finds /bin/bash on
@@ -818,8 +879,9 @@ EOF
 write_unit() {
   local tmp api_line=""
   mkdir -p "$(dirname "$UNIT_PATH")" && ensure_config_dir || return 1
-  if [ "$API_URL" != "$DEFAULT_API_URL" ]; then
-    api_line="Environment=$(systemd_quote "PINGER_API_URL=$API_URL")$NL"
+  # Only an environment override is copied into the unit; the daemon reads ping_url from the config itself.
+  if [ "$API_URL_SOURCE" = PINGER_PING_URL ] || [ "$API_URL_SOURCE" = PINGER_API_URL ]; then
+    api_line="Environment=$(systemd_quote "$API_URL_SOURCE=$API_URL")$NL"
   fi
   tmp="$UNIT_PATH.tmp.$$"
   cat >"$tmp" <<EOF
@@ -1051,6 +1113,10 @@ cmd_daemon() {
   DAEMON_MODE=""
   trap on_daemon_signal INT TERM
   trap remove_pid_file EXIT
+  if [ -n "$API_URL_ERROR" ]; then
+    log "daemon not started: $API_URL_ERROR"
+    require_ping_url
+  fi
   claim_pid_file || exit 0
   log "daemon started (pinger $PINGER_VERSION, pid $$, endpoint $API_URL)"
   daemon_mode
@@ -1116,6 +1182,7 @@ cmd_set_id() {
     shift
   done
   [ -n "$raw" ] || die "usage: pinger set-id <Device ID>"
+  require_ping_url
   id=$(normalize_device_id "$raw")
   if ! valid_device_id "$id"; then
     err "invalid Device ID '$raw'."
@@ -1147,6 +1214,7 @@ cmd_set_id() {
 cmd_ping() {
   local rc
   [ $# -eq 0 ] || die "usage: pinger ping"
+  require_ping_url
   require_device_id
   if is_halted; then
     print_halted_notice
@@ -1161,6 +1229,7 @@ cmd_ping() {
 
 cmd_start() {
   [ $# -eq 0 ] || die "usage: pinger start"
+  require_ping_url
   require_device_id
   if is_halted; then
     print_halted_notice
@@ -1237,7 +1306,13 @@ cmd_status() {
     say "Ping interval:  ${interval}s (default until the server sets it)"
   fi
   say "Service:        $SERVICE_DESC"
-  [ "$API_URL" != "$DEFAULT_API_URL" ] && say "Endpoint:       $API_URL (PINGER_API_URL)"
+  if [ -n "$API_URL_ERROR" ]; then
+    say "Ping URL:       INVALID: $API_URL ($(ping_url_source_text)); pings are not sent"
+  elif [ "$API_URL_SOURCE" = default ]; then
+    say "Ping URL:       $API_URL (default)"
+  else
+    say "Ping URL:       $API_URL (override: $(ping_url_source_text))"
+  fi
   say "Install ID:     $(read_install_id || say "not created yet (created on the next ping)")"
   say "Config:         $CONFIG_FILE"
   say "State file:     $STATE_FILE"
@@ -1311,6 +1386,10 @@ dashboard (right away, 1 hour later, then daily). 'pinger stop' turns it off.
 About once a day the background service checks for a newer Pinger client and
 shows one desktop notification per new version (it never updates itself).
 Find your Device ID at $DASHBOARD_URL
+
+Test machines can send pings to another Pinger server with PINGER_PING_URL=<URL>
+or a ping_url=<URL> line in the config file (https:// only; default
+$DEFAULT_API_URL).
 EOF
 }
 
