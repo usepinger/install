@@ -246,7 +246,7 @@ t_cli_basics() {
   begin "pinger version / help"
   new_home Darwin
   OUT=$(run "$REPO/bin/pinger" version)
-  assert_eq "version" "pinger 0.2.1" "$OUT"
+  assert_eq "version" "pinger 0.2.2" "$OUT"
   OUT=$(run "$REPO/bin/pinger" help)
   for c in "set-id <Device ID>" "ping" "status" "start" "stop" "uninstall" "version"; do
     assert_contains "help lists '$c'" "$OUT" "  $c"
@@ -295,7 +295,7 @@ t_install_macos() {
   # launchd's default PATH is /usr/bin:/bin; the CLI must run directly (no bash in front).
   local direct
   direct=$(env -i HOME="$H" PATH=/usr/bin:/bin "$PINGER" version 2>&1)
-  assert_eq "CLI runs directly under launchd's PATH=/usr/bin:/bin" "pinger 0.2.1" "$direct"
+  assert_eq "CLI runs directly under launchd's PATH=/usr/bin:/bin" "pinger 0.2.2" "$direct"
   assert_contains "plist RunAtLoad" "$plist" "<key>RunAtLoad</key>"
   assert_contains "plist KeepAlive only on failure" "$plist" "<key>SuccessfulExit</key>"
   assert_contains "plist passes API override" "$plist" "<string>$MOCK_URL</string>"
@@ -310,7 +310,7 @@ t_install_macos() {
   assert_contains "ping has X-Device-Id header" "$req" "x-device-id=$ID1"
   assert_contains "ping body has deviceId" "$req" "\"deviceId\":\"$ID1\""
   assert_contains "ping body has source macos" "$req" '"source":"macos"'
-  assert_contains "ping body has appVersion" "$req" '"appVersion":"0.2.1"'
+  assert_contains "ping body has appVersion" "$req" '"appVersion":"0.2.2"'
   assert_contains "ping body has osVersion" "$req" '"osVersion":"'
   assert_contains "ping body has ISO timestamp" "$req" '"timestamp":"20'
   assert_contains "ping goes to /v1/ping" "$req" "POST /v1/ping "
@@ -476,27 +476,27 @@ t_reinstall() {
 }
 
 t_versioning() {
-  begin "version 0.2.1 and pinned install URLs"
-  assert_eq "bin/pinger PINGER_VERSION is 0.2.1" 'PINGER_VERSION="0.2.1"' \
+  begin "version 0.2.2 and pinned install URLs"
+  assert_eq "bin/pinger PINGER_VERSION is 0.2.2" 'PINGER_VERSION="0.2.2"' \
     "$(grep '^PINGER_VERSION=' "$REPO/bin/pinger")"
-  assert_eq "install.sh INSTALLER_VERSION is 0.2.1" 'INSTALLER_VERSION="0.2.1"' \
+  assert_eq "install.sh INSTALLER_VERSION is 0.2.2" 'INSTALLER_VERSION="0.2.2"' \
     "$(grep '^INSTALLER_VERSION=' "$REPO/install.sh")"
-  assert_eq "CLI_URL_DEFAULT pinned to v0.2.1" \
-    'CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.2.1/bin/pinger"' \
+  assert_eq "CLI_URL_DEFAULT pinned to v0.2.2" \
+    'CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.2.2/bin/pinger"' \
     "$(grep '^CLI_URL_DEFAULT=' "$REPO/install.sh")"
   local hits
   hits=$(grep -n 'usepinger/install/HEAD' "$REPO/install.sh" "$REPO/README.md" "$REPO/bin/pinger")
   assert_eq "no HEAD install URLs left" "" "$hits"
-  hits=$(grep -c 'raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh' "$REPO/README.md")
-  check "README uses the v0.2.1 install URL" test "$hits" -ge 4
-  assert_contains "README uninstall one-liner uses v0.2.1" "$(file_text "$REPO/README.md")" \
-    'install/v0.2.1/install.sh)" -- --uninstall'
-  assert_contains "install.sh header uninstall one-liner uses v0.2.1" "$(head -n 20 "$REPO/install.sh")" \
-    'install/v0.2.1/install.sh)" -- --uninstall'
+  hits=$(grep -c 'raw.githubusercontent.com/usepinger/install/v0.2.2/install.sh' "$REPO/README.md")
+  check "README uses the v0.2.2 install URL" test "$hits" -ge 4
+  assert_contains "README uninstall one-liner uses v0.2.2" "$(file_text "$REPO/README.md")" \
+    'install/v0.2.2/install.sh)" -- --uninstall'
+  assert_contains "install.sh header uninstall one-liner uses v0.2.2" "$(head -n 20 "$REPO/install.sh")" \
+    'install/v0.2.2/install.sh)" -- --uninstall'
   assert_contains "install.sh has a Last updated stamp" "$(head -n 6 "$REPO/install.sh")" "# Last updated: 20"
   new_home Darwin
   OUT=$(run bash "$REPO/install.sh" --help 2>&1)
-  assert_contains "installer help shows version" "$OUT" "version 0.2.1"
+  assert_contains "installer help shows version" "$OUT" "version 0.2.2"
   assert_contains "installer help mentions pinger set-id" "$OUT" "pinger set-id <Device ID>"
 
   # Without PINGER_CLI_URL and outside a checkout, the installer downloads from the pin.
@@ -508,8 +508,8 @@ t_versioning() {
     PINGER_OS=Darwin bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
   RC=$?
   assert_eq "installer aborts when the pinned download fails" 1 "$RC"
-  assert_contains "installer downloads the CLI from the v0.2.1 tag" "$(file_text "$H/.stub/curl.log")" \
-    "https://raw.githubusercontent.com/usepinger/install/v0.2.1/bin/pinger"
+  assert_contains "installer downloads the CLI from the v0.2.2 tag" "$(file_text "$H/.stub/curl.log")" \
+    "https://raw.githubusercontent.com/usepinger/install/v0.2.2/bin/pinger"
 }
 
 # fake_curl_setup: $H/dl/install.sh (outside a checkout) and a curl stub in $H/fakecurl that
@@ -550,8 +550,8 @@ t_sha256() {
     bash "$H/dl/install.sh" --device-id "$ID1" 2>&1)
   RC=$?
   assert_eq "genuine pinned download installs (exit 0)" 0 "$RC"
-  assert_contains "downloads from the pinned v0.2.1 URL" "$(file_text "$H/.stub/curl.log")" \
-    "https://raw.githubusercontent.com/usepinger/install/v0.2.1/bin/pinger"
+  assert_contains "downloads from the pinned v0.2.2 URL" "$(file_text "$H/.stub/curl.log")" \
+    "https://raw.githubusercontent.com/usepinger/install/v0.2.2/bin/pinger"
   check "installed CLI matches bin/pinger" cmp -s "$PINGER" "$REPO/bin/pinger"
   assert_contains "Device ID saved" "$(file_text "$CONFIG")" "device_id=$ID1"
 
@@ -692,6 +692,105 @@ t_permissions() {
   assert_eq "Linux: state is 600" "-rw-------" "$(mode_of "$d/state")"
   assert_eq "Linux: systemd unit is 644" "-rw-r--r--" "$(mode_of "$H/xdg/systemd/user/pinger.service")"
   assert_contains "systemd unit sets UMask=0077" "$(file_text "$H/xdg/systemd/user/pinger.service")" "UMask=0077"
+}
+
+# ping_body: JSON body of the last ping the mock received.
+ping_body() { mock_last | sed 's/^.* body=//'; }
+# json_field <json> <key>: string value of a top-level key ("" if missing), via python3.
+json_field() {
+  printf '%s' "$1" | python3 -c 'import json,sys; v=json.load(sys.stdin).get(sys.argv[1]); print("" if v is None else v)' "$2" 2>/dev/null
+}
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+
+t_install_identity() {
+  begin "installId and hostname: generated once, private, sent with every ping"
+  local d iid iid2 body host
+  new_home Darwin
+  d="$H/.config/pinger"
+  OUT=$(run sh -c 'umask 022; exec bash "$1" --device-id "$2"' sh "$REPO/install.sh" "$ID1" 2>&1)
+  RC=$?
+  assert_eq "install under umask 022 exits 0" 0 "$RC"
+  check "install-id file created" test -f "$d/install-id"
+  assert_eq "install-id is 600" "-rw-------" "$(mode_of "$d/install-id")"
+  assert_eq "config dir is 700" "drwx------" "$(mode_of "$d")"
+  iid=$(file_text "$d/install-id")
+  check "install-id is a lowercase UUID v4" sh -c 'printf "%s\n" "$1" | grep -Eq "$2"' sh "$iid" "$UUID_RE"
+  body=$(ping_body)
+  check "test ping body is valid JSON" sh -c 'printf "%s" "$1" | python3 -c "import json,sys; json.load(sys.stdin)"' sh "$body"
+  assert_eq "test ping sends the saved installId" "$iid" "$(json_field "$body" installId)"
+  host=$(run sh -c 'hostname' | tr -d '\000-\037' | cut -c1-256)
+  assert_eq "test ping sends the machine hostname" "$host" "$(json_field "$body" hostname)"
+  assert_eq "deviceId is still sent" "$ID1" "$(json_field "$body" deviceId)"
+  assert_contains "X-Device-Id header is still sent" "$(mock_last)" "x-device-id=$ID1"
+  assert_not_contains "config file does not hold the install ID" "$(file_text "$CONFIG")" "$iid"
+
+  # Stable across invocations, set-id, a re-install and the daemon.
+  run "$PINGER" ping >/dev/null 2>&1
+  assert_eq "pinger ping reuses the installId" "$iid" "$(json_field "$(ping_body)" installId)"
+  run "$PINGER" set-id "$ID2" >/dev/null 2>&1
+  assert_eq "set-id keeps the installId" "$iid" "$(json_field "$(ping_body)" installId)"
+  assert_eq "set-id pings with the new Device ID" "$ID2" "$(json_field "$(ping_body)" deviceId)"
+  OUT=$(run bash "$REPO/install.sh" 2>&1)
+  assert_eq "re-install keeps the installId" "$iid" "$(file_text "$d/install-id")"
+  assert_eq "re-install ping sends the same installId" "$iid" "$(json_field "$(ping_body)" installId)"
+  mock_reset
+  run PINGER_DAEMON_MAX_LOOPS=1 "$PINGER" daemon >/dev/null 2>&1
+  assert_eq "daemon ping sends the same installId" "$iid" "$(json_field "$(ping_body)" installId)"
+  assert_contains "status shows the installId" "$(run "$PINGER" status 2>&1)" "Install ID:     $iid"
+
+  # Upgrading from a version without install IDs: created lazily on the next ping.
+  rm -f "$d/install-id"
+  assert_contains "status before the next ping says it is not created yet" \
+    "$(run "$PINGER" status 2>&1)" "Install ID:     not created yet"
+  run sh -c 'umask 022; exec "$1" ping' sh "$PINGER" >/dev/null 2>&1
+  check "upgrade: install-id created on the next ping" test -f "$d/install-id"
+  assert_eq "upgrade: install-id is 600" "-rw-------" "$(mode_of "$d/install-id")"
+  iid2=$(file_text "$d/install-id")
+  check "upgrade: new install ID is a UUID v4" sh -c 'printf "%s\n" "$1" | grep -Eq "$2"' sh "$iid2" "$UUID_RE"
+  assert_eq "upgrade: ping sends the new installId" "$iid2" "$(json_field "$(ping_body)" installId)"
+  run "$PINGER" ping >/dev/null 2>&1
+  assert_eq "upgrade: next ping reuses it" "$iid2" "$(json_field "$(ping_body)" installId)"
+  assert_eq "no temporary files left" "" "$(ls -a "$d" | grep '\.tmp\.')"
+
+  # An existing valid ID is kept as is; a corrupt one is replaced; loose permissions are tightened.
+  printf 'legacy_ID-0123456789\n' >"$d/install-id"
+  chmod 644 "$d/install-id"
+  run "$PINGER" ping >/dev/null 2>&1
+  assert_eq "existing valid install ID is kept" "legacy_ID-0123456789" "$(json_field "$(ping_body)" installId)"
+  assert_eq "loose install-id tightened to 600" "-rw-------" "$(mode_of "$d/install-id")"
+  printf 'not a valid id!\n' >"$d/install-id"
+  run "$PINGER" ping >/dev/null 2>&1
+  iid2=$(file_text "$d/install-id")
+  check "corrupt install-id replaced with a UUID v4" sh -c 'printf "%s\n" "$1" | grep -Eq "$2"' sh "$iid2" "$UUID_RE"
+  assert_eq "ping sends the replacement installId" "$iid2" "$(json_field "$(ping_body)" installId)"
+
+  # If the ID cannot be saved, the ping is still sent, without an unstable installId.
+  rm -f "$d/install-id"
+  mkdir "$d/install-id"
+  OUT=$(run "$PINGER" ping 2>&1)
+  RC=$?
+  assert_eq "ping still succeeds when the install ID cannot be saved" 0 "$RC"
+  body=$(ping_body)
+  assert_eq "no installId sent when it cannot be saved" "" "$(json_field "$body" installId)"
+  assert_eq "hostname still sent" "$host" "$(json_field "$body" hostname)"
+  assert_contains "the problem is logged" "$(file_text "$d/pinger.log")" "could not read or save the install ID"
+  rmdir "$d/install-id"
+
+  # Uninstall removes it.
+  run "$PINGER" uninstall --yes >/dev/null 2>&1
+  check "uninstall removes install-id and the config dir" test ! -e "$d"
+
+  # Linux with a custom XDG_CONFIG_HOME.
+  new_home Linux
+  OUT=$(run XDG_CONFIG_HOME="$H/xdg" bash "$REPO/install.sh" --device-id "$ID1" 2>&1)
+  RC=$?
+  assert_eq "Linux install exits 0" 0 "$RC"
+  iid=$(file_text "$H/xdg/pinger/install-id")
+  assert_eq "Linux: install-id is 600" "-rw-------" "$(mode_of "$H/xdg/pinger/install-id")"
+  body=$(ping_body)
+  assert_eq "Linux: ping sends the installId" "$iid" "$(json_field "$body" installId)"
+  assert_eq "Linux: ping sends the hostname" "$host" "$(json_field "$body" hostname)"
+  assert_eq "Linux: source is linux" "linux" "$(json_field "$body" source)"
 }
 
 t_interval() {
@@ -1570,7 +1669,7 @@ t_update_notify() {
   next=$(state_of update_next_check_epoch)
   check "next check is 20 to 28 hours later" test "$next" -ge $((T0 + 72000)) -a "$next" -le $((T0 + 100800))
   assert_contains "notification logged" "$(pinger_log)" \
-    "update check: version 0.3.0 is available (running 0.2.1); desktop notification sent (osascript)"
+    "update check: version 0.3.0 is available (running 0.2.2); desktop notification sent (osascript)"
   assert_eq "check fetches /cli/latest.json" "GET /cli/latest.json" "$(file_text "$MOCK_DIR/latest_requests.log")"
 
   utick $((T0 + 3600))
@@ -1638,7 +1737,7 @@ t_update_ignored() {
   local body pings
   new_home Darwin
   install_id "$ID1"
-  for body in '{"version":"0.2.1"}' '{"version":"0.1.9"}' '{"version":"0.0.1"}'; do
+  for body in '{"version":"0.2.2"}' '{"version":"0.1.9"}' '{"version":"0.0.1"}'; do
     update_state_reset
     latest_set 200 "$body"
     pings=$(mock_count)
@@ -1649,7 +1748,7 @@ t_update_ignored() {
     assert_eq "$body: no notified version" "" "$(state_of update_notified_version)"
     assert_eq "$body: check time saved" $T0 "$(state_of update_last_check_epoch)"
   done
-  assert_contains "up to date is logged" "$(pinger_log)" "latest version is 0.2.1; pinger 0.2.1 is up to date"
+  assert_contains "up to date is logged" "$(pinger_log)" "latest version is 0.2.2; pinger 0.2.2 is up to date"
 
   local spec code
   for spec in "200|not json at all" "200|{\"install\":\"x\"}" "200|{\"version\":\"v0.3.0\"}" \
@@ -1704,7 +1803,7 @@ t_update_ignored() {
   assert_eq "failing notifier: daemon exits 0" 0 "$RC"
   assert_eq "failing notifier: attempted once" 1 "$(update_notify_count)"
   assert_eq "failing notifier: version recorded" 0.4.0 "$(state_of update_notified_version)"
-  assert_contains "failing notifier: logged" "$(pinger_log)" "version 0.4.0 is available (running 0.2.1); desktop notification not shown"
+  assert_contains "failing notifier: logged" "$(pinger_log)" "version 0.4.0 is available (running 0.2.2); desktop notification not shown"
   utick $((T0 + 100800))
   assert_eq "failing notifier: not attempted again" 1 "$(update_notify_count)"
   rm -f "$H/.stub/notify-fail"
@@ -1836,6 +1935,7 @@ t_reinstall
 t_versioning
 t_sha256
 t_permissions
+t_install_identity
 t_interval
 t_halt_401_ping
 t_halt_403_daemon

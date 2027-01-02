@@ -2,16 +2,16 @@
 #
 # Pinger installer for macOS and Linux (https://usepinger.com).
 #
-# Last updated: 2026-12-30 12:40 CST
+# Last updated: 2027-01-02 00:29 CST
 #
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)"
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.2/install.sh)"
 #
 # Non-interactive:
-#   PINGER_DEVICE_ID=<Device ID> /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)"
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)" -- --device-id <Device ID>
+#   PINGER_DEVICE_ID=<Device ID> /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.2/install.sh)"
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.2/install.sh)" -- --device-id <Device ID>
 #
 # Uninstall (works even when pinger is not on your PATH; add --yes to skip the confirmation):
-#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)" -- --uninstall
+#   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.2/install.sh)" -- --uninstall
 #
 # Installs ~/.local/bin/pinger (a downloaded CLI must match the pinned SHA-256),
 # adds ~/.local/bin to your PATH in your shell startup file if needed, saves the
@@ -23,11 +23,11 @@
 
 set -u
 
-INSTALLER_VERSION="0.2.1"
+INSTALLER_VERSION="0.2.2"
 # Pinned to the release tag matching INSTALLER_VERSION, so the CLI version matches the installer.
-CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.2.1/bin/pinger"
+CLI_URL_DEFAULT="https://raw.githubusercontent.com/usepinger/install/v0.2.2/bin/pinger"
 # SHA-256 of bin/pinger at that tag. A downloaded CLI must match it exactly.
-CLI_SHA256_DEFAULT="2230ee2edc23212416bcec919c5aed717a7b39bc39db44b45fd7e2904d595248"
+CLI_SHA256_DEFAULT="326207667c12be397e845cb75d13ae9edcc8a3291a5e5faf05cf0034ba253b1a"
 DASHBOARD_URL="https://usepinger.com/dashboard"
 NL='
 '

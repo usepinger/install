@@ -7,16 +7,16 @@ the [dashboard](https://usepinger.com/dashboard), and you get a notification whe
 ## Install
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)"
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.2/install.sh)"
 ```
 
-This installs version 0.2.1. The installer asks for your **Device ID** (the 12-character ID
+This installs version 0.2.2. The installer asks for your **Device ID** (the 12-character ID
 shown on the dashboard, for example `ab23cd45ef67`). To pass it without a prompt:
 
 ```bash
-PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)"
+PINGER_DEVICE_ID=ab23cd45ef67 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.2/install.sh)"
 # or
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)" -- --device-id ab23cd45ef67
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.2/install.sh)" -- --device-id ab23cd45ef67
 ```
 
 Requirements: macOS or Linux, `bash` (macOS's built-in bash 3.2 is fine) and `curl`. No Node,
@@ -72,7 +72,7 @@ terminal that was open during the install), use the full path:
 or the one-line command, which works even if the CLI itself is gone:
 
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.1/install.sh)" -- --uninstall
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/usepinger/install/v0.2.2/install.sh)" -- --uninstall
 ```
 
 This removes the launchd agent or systemd unit, `~/.local/bin/pinger` and `~/.config/pinger/`.
@@ -87,7 +87,7 @@ the device on the dashboard.
 | --- | --- |
 | `pinger set-id <Device ID>` | Save a new Device ID, clear any halted state, restart the background service and send a test ping. |
 | `pinger ping` | Send one ping now and print the HTTP status and the next interval. |
-| `pinger status` | Show the Device ID, whether pinging is running, stopped or halted (and why), the last ping, the ping interval and the service state. |
+| `pinger status` | Show the Device ID, the install ID, whether pinging is running, stopped or halted (and why), the last ping, the ping interval and the service state. |
 | `pinger start` | Start the background service. |
 | `pinger stop` | Stop the background service (and any removed-device notifications). It stays stopped after a reboot until `pinger start`. |
 | `pinger uninstall [--yes]` | Remove the background service, the CLI and its configuration. |
@@ -95,6 +95,32 @@ the device on the dashboard.
 | `pinger help` | Show help. |
 
 The Device ID is not a secret; `pinger status` always shows it in full.
+
+### What a ping sends
+
+Each ping is a `POST` to `https://ping.usepinger.com/v1/ping` with the Device ID in the
+`X-Device-Id` header and this JSON body:
+
+```json
+{
+  "deviceId": "ab23cd45ef67",
+  "source": "macos",
+  "appVersion": "0.2.2",
+  "osVersion": "macOS 15.2",
+  "timestamp": "2027-01-02T06:00:00Z",
+  "installId": "3f0c9a52-8d1e-4b7a-9c2f-6e5d4a3b2c1d",
+  "hostname": "my-mac.local"
+}
+```
+
+- `installId` is a random lowercase UUID created once per computer and saved in
+  `~/.config/pinger/install-id` (mode 600). It stays the same across pings, restarts,
+  re-installs and `pinger set-id`, so the dashboard can tell apart two computers that use the
+  same Device ID. Installs made before 0.2.2 create it on their next ping; you don't need to
+  re-run the installer. `pinger uninstall` deletes it. If it can't be saved, the ping is sent
+  without it.
+- `hostname` is the computer's hostname (control characters and surrounding spaces removed, at
+  most 256 characters).
 
 ### Ping interval
 
@@ -183,6 +209,7 @@ the installed version, it shows one desktop notification for that version:
 | --- | --- |
 | `~/.local/bin/pinger` | The CLI. |
 | `~/.config/pinger/config` | `device_id=<Device ID>` (plain text). |
+| `~/.config/pinger/install-id` | This computer's install ID, sent as `installId` with every ping. |
 | `~/.config/pinger/state` | Running/stopped/halted state, halt reason, last ping result, the server-driven ping interval, the removed-device notification schedule and the new-version check. |
 | `~/.config/pinger/pinger.log` | Service log (kept small automatically). |
 | `~/Library/LaunchAgents/com.usepinger.pinger.plist` | launchd agent (macOS). |
@@ -200,7 +227,7 @@ The tests run every scenario against a temporary `HOME`, a local mock API
 (`tests/mock_server.py`, needs `python3`) and stub `launchctl`/`systemctl`/`sleep` commands, so
 they never touch your real launchd/systemd session, config or the production API. They cover
 install, reinstall (keeping the saved Device ID), the LaunchAgent and version pins, the
-automatic `PATH` setup, `install.sh --uninstall`, the server-driven interval, halting on 401/403, recovery with `set-id`, `status`,
+automatic `PATH` setup, `install.sh --uninstall`, the `installId`/`hostname` ping fields and the install ID file, the server-driven interval, halting on 401/403, recovery with `set-id`, `status`,
 retries on network/5xx/429 errors, the removed-device notification schedule and the
 new-version notification (with a mocked clock, a mock `latest.json` and stub
 `osascript`/`notify-send`, so no real notification is shown and the real website is never
